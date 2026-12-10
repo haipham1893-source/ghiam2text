@@ -3,14 +3,14 @@
 ## Đợt 0: xác minh rủi ro (trước khi code)
 | Mã | Việc | R | Phụ thuộc | Kiểm tra xong khi |
 |---|---|---|---|---|
-| T0 | Có API key UCall + slug; gọi `customer_report` của 1 chiến dịch thật, lưu response mẫu, xem có link ghi âm từng bước không, link có hết hạn không | R2, R4 | API key | Có file JSON mẫu; trả lời được G5. Nếu không có link từng bước thì dừng, sửa đặc tả |
+| T0 | Sếp đăng nhập UCall trong trình duyệt; xem trang báo cáo chiến dịch, nút Xuất (tải thẳng hay email), dữ liệu nội bộ web dùng | R2, R4 | sếp đăng nhập | Trả lời được G5; có 1 file Excel xuất từ web |
 | T0b | Kiểm credential Google trên n8n có quyền Sheets, đọc/ghi thử 1 ô trên bản sao của file CRM | R6 | — | Ghi được ô trên bản sao |
 
 ## Đợt 1: lát cắt mỏng, 1 máy, 1 chiến dịch
 | Mã | Việc | R | Phụ thuộc | Kiểm tra xong khi |
 |---|---|---|---|---|
 | T1 | Tạo Data Table Campaigns, Calls, Learn trên n8n | R1, R3 | T0 | 3 bảng có đủ trường theo TECH-SPEC §2 |
-| T2 | Workflow M1: Schedule 30' kéo cuộc mới vào Calls, không trùng | R2 | T1 | Chạy 2 lần liên tiếp: lần 2 không thêm dòng |
+| T2 | App M1 robot: tự đăng nhập, xuất Excel 1 chiến dịch, đọc, `ingest` lên n8n (lọc trùng) | R2, R16 | T0, T1 | Chạy 2 lần liên tiếp: lần 2 không thêm dòng; xóa cookie vẫn tự đăng nhập |
 | T3 | Workflow M2: webhook action config / claim / heartbeat / report, khóa 20' | R3 | T1 | Gọi claim 2 lần song song chỉ 1 lần nhận được cuộc |
 | T4 | Workflow M3: ghi Google Sheet (tìm SĐT, ghi Ten + ChatLuongKhach, thêm dòng khi chưa có), thử lại 5 lần | R6, R10 | T0b, T1 | Test trên bản sao file CRM: cập nhật đúng dòng, lần 2 không thêm dòng |
 | T5 | App M4 thợ nghe: vòng claim → tải → Whisper → report (dùng lại transcribe_segment, bộ lọc v3) | R4 | T3 | 10 cuộc thật lên trạng thái Đã nghe với text từng bước |
@@ -29,6 +29,7 @@
 ## Đợt 3: hoàn thiện
 | Mã | Việc | R | Phụ thuộc | Kiểm tra xong khi |
 |---|---|---|---|---|
+| T12b | M1b AI tự sửa robot: sao lưu, gọi claude -p giới hạn thư mục, chạy thử, khôi phục | R17 | T2 | Làm hỏng cố ý 1 bộ chọn → tự sửa lại hoặc khôi phục + báo |
 | T13 | Trang Tổng quan (đếm theo trạng thái, máy đang làm gì) | R11 | T3 | Số khớp với bảng Calls |
 | T14 | Dọn dữ liệu: tắt lưu lượt chạy thành công, xóa cuộc đã đẩy sau 30 ngày | R12 | T2–T4 | Sau 1 tuần chỉ còn lượt lỗi |
 | T15 | Kiểm luồng Excel tay v11 vẫn chạy | R13 | T5 | Chạy 1 file Excel cũ như v11l |

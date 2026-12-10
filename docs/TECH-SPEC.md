@@ -1,9 +1,9 @@
-# TECH-SPEC — GhiAm2Text tự động (v0.3, đã duyệt 10/12/2026)
+# TECH-SPEC — GhiAm2Text tự động (v0.4, 10/12/2026 — đổi sang robot web)
 
 ## 1. Kiến trúc tổng thể
 
 ```
- UCall API ──(n8n hỏi mỗi 30 phút)──► n8n "Điều phối"
+ Web UCall ◄──(robot trên máy, 30 phút)── máy giữ lượt robot ──► n8n "Điều phối"
                                         │  Data Table: Chiến dịch, Cuộc gọi, Cấu hình
                                         │  webhook /ghiam2text-auto (máy gọi vào)
             ┌───────────────────────────┴───────────────────────────┐
@@ -19,8 +19,9 @@ Nguyên tắc: **n8n giữ sự thật**. Hàng chờ, trạng thái, cấu hìn
 ### Module
 | Module | Nơi chạy | Trách nhiệm |
 |---|---|---|
-| M1 Thu thập UCall | n8n (Schedule 30') | Gọi `customer_report` cho các chiến dịch đang bật, thêm cuộc mới vào bảng Cuộc gọi (khóa trùng = id cuộc UCall) |
-| M2 API điều phối | n8n (Webhook) | Các action cho máy: `config`, `claim`, `heartbeat`, `report`, `review_list`, `review_save`, `campaign_save`, `learn_push/pull` |
+| M1 Robot UCall | App (luồng nền) | Mỗi 30': giành lượt robot (claim kind=robot trên n8n); Playwright + Chromium có sẵn, profile riêng trong APP\\robot_profile; tự đăng nhập; với mỗi chiến dịch đang theo dõi: mở báo cáo, xuất Excel, đọc bằng code v11 (inspect_workbook, cột L–P), gửi cuộc mới lên n8n (action `ingest`). Các bộ chọn và bước bấm nằm riêng trong `robot_ucall.py` để AI sửa được |
+| M1b Tự sửa robot | App | Robot lỗi 2 lượt liền: lưu ảnh chụp + HTML trang + log, sao lưu `robot_ucall.py`, gọi `claude -p` (gói Max, chỉ cho phép đọc/sửa thư mục robot) để sửa, chạy thử 1 chiến dịch; được thì giữ, không được thì khôi phục và báo khay |
+| M2 API điều phối | n8n (Webhook) | Các action cho máy: `config`, `ingest` (thêm cuộc, lọc trùng), `claim` (kind = nghe/chấm/robot), `heartbeat`, `report`, `review_list`, `review_save`, `campaign_save`, `learn_push/pull` |
 | M3 Ghi CRM | n8n (gọi từ M2 + Schedule thử lại) | Node Google Sheets: đọc cột SoDienThoai của tab chiến dịch, tìm dòng, ghi Ten (lời khách) + ChatLuongKhach, hoặc thêm dòng; thử lại tối đa 5 lần |
 | M4 Thợ nghe | App (luồng nền) | Vòng lặp: claim → tải đoạn → Whisper (dùng lại `transcribe_segment`, bộ lọc v3, kịch bản, sửa từ) → báo cáo |
 | M5 Thợ chấm | App (luồng nền) | Gom cuộc đã nghe (≤ 20 hoặc 10 phút), gọi `claude -p` (dùng lại `build_eval_system`/`ask_claude`), báo cáo điểm |
@@ -42,13 +43,14 @@ Luồng Excel tay của v11 (R13) giữ nguyên, tách khỏi luồng tự độ
 | filters | text (JSON) | `min_call_sec`, `min_answers` |
 | crm_sheet_id, crm_tab | string | file Google Sheet CRM + tab (mặc định Leads) |
 | crm_cols | text (JSON) | tên cột: `{"phone":"SoDienThoai","answers":"Ten","score":"ChatLuongKhach"}` để đổi được khi file khác cấu trúc |
-| last_polled_at | datetime | mốc `start_at__gt` cho lần hỏi sau |
+| last_polled_at | datetime | lần robot xuất gần nhất |
+| ucall_report_url | string | đường dẫn trang báo cáo chiến dịch trên app.ucall.vn |
 | updated_at | datetime | |
 
 **GhiAm2Text_Calls** (mỗi cuộc gọi một dòng)
 | Trường | Kiểu | Ghi chú |
 |---|---|---|
-| call_id | string | id customer_report UCall, khóa chính |
+| call_id | string | khóa chính = hash(campaign + SĐT + thời gian gọi) vì Excel không chắc có id cuộc |
 | campaign_id | string | |
 | phone, customer_name | string | |
 | called_at, duration_sec | datetime, int | |
@@ -93,7 +95,8 @@ Ghi CRM (G2), ví dụ: cuộc SĐT `0985400000`, điểm 2 → tìm dòng có `
 Nhu cầu: để anh xem`, `ChatLuongKhach` = 2. Không thấy thì thêm dòng với `SoDienThoai`, `Ten`, `CampaignID`/`TenChienDich` của chiến dịch, `ChatLuongKhach`.
 
 ## 4. Tích hợp ngoài
-- **UCall**: `GET https://admin.ucall.vn/api/company/{slug}/call_campaign/{id}/customer_report?start_at__gt=…&size=100&page=N`, header `x-api-key`. Key lưu thành credential trên n8n, không nằm trong app. Chưa có response mẫu, nên việc lấy link ghi âm từng bước (G5) là rủi ro số 1.
+- **UCall (web)**: https://app.ucall.vn/dashboard, Next.js, đăng nhập email + mật khẩu (Google không tự động được). Mật khẩu ở Windows Credential Manager (thư viện `keyring`), không ghi ra file, không gửi lên n8n. Robot dùng Playwright + Chromium cài kèm app (~150 MB). Môi trường cloud của Claude bị chặn app.ucall.vn nên mọi thử nghiệm robot làm trên máy sếp.
+- **UCall (API, để sau)**: `admin.ucall.vn/api` với `x-api-key`; dùng cho R14/R15 khi có key.
 - **Claude**: `claude -p` gói Max trên từng máy, như v11l. Hết phiên thì app hiện thông báo khay và nút "🔑 Đăng nhập Claude". Nếu cả 2 máy hết phiên thì cuộc dừng ở "Đã nghe", không mất.
 - **CRM = Google Sheet**: n8n dùng credential Google (cần cấp quyền Sheets nếu credential hiện tại chỉ có Drive). Sheet có hệ thống phân lead riêng chạy mỗi 15 phút (tab Rules), nên M3 chỉ ghi đúng 2 ô của một dòng, hoặc thêm 1 dòng. Ghi theo lô (gom các cuộc trong 1 lượt) để không chạm hạn mức API Google (60 lần ghi/phút/người dùng).
 - **n8n**: tự host, đã có workflow đồng bộ job v10. Workflow mới tắt lưu lượt chạy thành công.
@@ -115,13 +118,16 @@ Nhu cầu: để anh xem`, `ChatLuongKhach` = 2. Không thấy thì thêm dòng 
 |---|---|---|---|
 | D1 | Whisper trên máy | Transcript UCall | Sếp chốt; chất lượng đang ổn, còn tinh chỉnh được |
 | D2 | Claude Max qua `claude -p` | API key trong n8n | Sếp chốt; không tốn thêm tiền. Đổi lại: cần máy bật và còn phiên đăng nhập |
-| D3 | n8n hỏi UCall mỗi 30' | Webhook UCall | Tài liệu không mô tả payload webhook; polling dễ kiểm soát |
+| D3 | Robot web xuất Excel mỗi 30' (sếp chọn 10/12) | API customer_report; webhook | File Excel web chắc có link từng bước; không phải chờ API key. Đổi lại: kém bền, cần tự đăng nhập + AI tự sửa (R16, R17) |
+| D7 | Đẩy số lên UCall (giai đoạn 2) qua API | Robot tải file lên | API 1 lệnh, không phải bấm, không có nguy cơ bấm nhầm bật chiến dịch |
 | D4 | Hàng chờ theo từng cuộc trên Data Table | Job theo file Excel như v10 | Cuộc đến rải rác, chia việc theo cuộc thì 2 máy chia đều, nghe lại từng cuộc |
 | D5 | n8n ghi Google Sheet | Máy ghi Sheet | Thử lại tập trung, quyền Google chỉ cấp cho n8n, không lưu trên máy |
 | D6 | Máy giữ model Whisper trong RAM khi chạy ẩn | Nạp lại mỗi lần | Nạp model mất vài phút; RAM 16 GB đủ |
 
 ## 8. Rủi ro và điểm chưa chắc
-1. **G5**: API có trả link từng đoạn lời khách không. Nếu không, Whisper trên file cả cuộc chỉ ra lời bot (đã đo 8/12) → phải tìm cách khác. Cần API key để thử **trước khi làm gì khác**.
+1. **G5**: nút Xuất trên web tải thẳng hay gửi email. Nếu chỉ gửi email thì robot phải đọc email (Gmail) hoặc chuyển sang cách 2b (đọc dữ liệu nội bộ web). Cần sếp đăng nhập 1 lần để xem **trước khi làm gì khác**.
+1b. UCall có thể cấm robot trong điều khoản; tài khoản có thể bị khóa. Nên chạy thưa (30') và chỉ đọc.
+1c. AI tự sửa có thể sửa sai mà chạy thử vẫn qua: luôn so số cuộc xuất được với lượt trước, lệch bất thường thì báo.
 2. Hạn mức gói Max khi chấm liên tục: cần đo số cuộc/ngày. Lô 20 cuộc/lượt giúp giảm số lần gọi.
 3. Kích thước Data Table khi số cuộc lớn (nghìn cuộc/tháng): R12 xóa sau 30 ngày; dữ liệu cũ vẫn còn trên CRM.
 4. Máy công ty tắt ngoài giờ, máy nhà có thể tắt: có lúc không máy nào bật, nên độ trễ không đảm bảo.

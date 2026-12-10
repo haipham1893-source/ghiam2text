@@ -1,4 +1,4 @@
-# PRD — GhiAm2Text tự động (v0.3, đã duyệt 10/12/2026)
+# PRD — GhiAm2Text tự động (v0.4, 10/12/2026 — đổi sang robot web)
 
 ## 1. Bối cảnh và mục tiêu
 Hiện sếp phải xuất Excel từ UCall, mở app, chọn file, chờ nghe, rồi tự chép kết quả sang nơi khác. Bản nâng cấp tự làm toàn bộ việc đó: **UCall gọi xong → hệ thống tự kéo kết quả → Whisper nghe lời khách → Claude chấm điểm → ghi lên Google Sheet CRM của sếp** (ví dụ file "CRM_DataTong Voucher Vinhomes", tab Leads). Sếp chỉ còn hai việc: đẩy data lên UCall và nghe lại những cuộc bị giữ.
@@ -13,7 +13,7 @@ Người dùng duy nhất là sếp, dùng trên 2 máy Windows: máy công ty v
 
 **Luồng 1: tự động (không cần người)**
 1. Sếp đẩy danh sách số lên một chiến dịch UCall đã khai báo, rồi bật chiến dịch.
-2. Cứ 30 phút, n8n hỏi UCall các cuộc mới gọi xong. Mỗi cuộc mới được thêm vào hàng chờ chung.
+2. Cứ 30 phút, robot trên một máy đang bật tự đăng nhập web UCall (app.ucall.vn), xuất Excel báo cáo các chiến dịch đang theo dõi, đọc ra các cuộc mới và đưa vào hàng chờ chung trên n8n.
 3. Một trong hai máy đang bật nhận cuộc đó (khóa lại để máy kia không làm trùng), tải các đoạn ghi âm và chạy Whisper.
 4. Claude (gói Max trên chính máy đó) chấm điểm theo prompt của chiến dịch.
 5. Cuộc rõ ràng thì ghi ngay lên Google Sheet CRM của chiến dịch (tìm dòng theo SĐT, ghi tên + điểm). Cuộc cần nghe thì đánh dấu "Chờ nghe".
@@ -30,7 +30,7 @@ Trên trang "Chiến dịch", sếp thêm chiến dịch mới: mã chiến dị
 | Mã | Mô tả | Ưu tiên | Tiêu chí nghiệm thu |
 |---|---|---|---|
 | R1 | Khai báo chiến dịch (mã UCall, kịch bản, prompt, link CRM, bật/tắt) trên app, đồng bộ 2 máy | Bắt buộc | Thêm chiến dịch X ở máy công ty → trong ≤ 5 phút máy nhà hiện X với đủ trường giống hệt |
-| R2 | Tự kéo cuộc gọi mới từ UCall mỗi 30 phút, chỉ với chiến dịch đang bật theo dõi | Bắt buộc | Chiến dịch có 10 cuộc vừa gọi xong → sau ≤ 30 phút hàng chờ có đúng 10 mục mới; chạy lại lần nữa không sinh mục trùng |
+| R2 | Robot web trên máy tự kéo cuộc gọi mới từ UCall mỗi 30 phút (xuất Excel), chỉ với chiến dịch đang bật theo dõi; chỉ 1 máy chạy robot mỗi lượt | Bắt buộc | Chiến dịch có 10 cuộc vừa gọi xong → sau ≤ 30 phút hàng chờ có đúng 10 mục mới; chạy lại lần nữa không sinh mục trùng |
 | R3 | Hàng chờ chung giữa 2 máy, mỗi cuộc chỉ một máy xử lý; máy chết giữa chừng thì sau thời hạn khóa máy kia nhận làm tiếp | Bắt buộc | Bật cả 2 máy với 20 cuộc → mỗi cuộc xử lý đúng 1 lần. Tắt ngang máy A khi đang làm → sau ≤ 20 phút máy B làm tiếp cuộc đó |
 | R4 | Whisper nghe từng đoạn lời khách (link ghi âm từng bước lấy từ API), dùng kịch bản + sửa từ của chiến dịch như v11 | Bắt buộc | Với 30 cuộc mẫu đã có bản sếp sửa, tỉ lệ đoạn đúng không thấp hơn bản v11l trên cùng dữ liệu |
 | R5 | Claude (gói Max, `claude -p` trên máy) chấm điểm theo thang 0–3 của sếp (mục 6), kèm lý do và đoán lời khách | Bắt buộc | Mỗi cuộc đã nghe có điểm ∈ {0,1,2,3} + lý do; khách hỏi giá → 2; khách hẹn gọi lại/kết bạn Zalo → 1; Claude lỗi (hết phiên, hết hạn mức) thì cuộc chuyển "Lỗi Claude", không mất, app báo sếp đăng nhập |
@@ -41,9 +41,11 @@ Trên trang "Chiến dịch", sếp thêm chiến dịch mới: mã chiến dị
 | R10 | Đẩy lỗi thì tự thử lại (tối đa 5 lần, giãn cách tăng dần), sau đó báo sếp | Bắt buộc | Tắt link CRM → cuộc ở "Lỗi đẩy", thử lại theo lịch; bật lại → lên CRM, không trùng |
 | R11 | Trang tổng quan: số cuộc theo trạng thái (Chờ / Đang nghe / Chờ nghe / Đã đẩy / Lỗi) theo chiến dịch, máy nào đang làm gì | Nên có | Số trên trang khớp với hàng chờ trên n8n |
 | R12 | Giữ lượng dữ liệu n8n nhỏ: không lưu lượt chạy thành công, xóa mục đã đẩy xong sau 30 ngày | Nên có | Sau 1 tuần chạy, số lượt chạy được lưu trên n8n chỉ gồm lượt lỗi |
+| R16 | Robot tự đăng nhập lại khi hết phiên (email + mật khẩu lưu trong Windows Credential Manager, sếp nhập 1 lần) | Bắt buộc | Xóa cookie phiên → lượt sau robot tự đăng nhập và xuất được file, sếp không phải làm gì |
+| R17 | Robot lỗi do UCall đổi giao diện thì app gọi Claude Max trên máy sửa file robot (chỉ file robot), chạy thử; hỏng thì quay lại bản cũ và báo sếp | Bắt buộc | Đổi cố ý 1 bộ chọn trong file robot → lượt sau Claude sửa lại và xuất được file; nếu Claude không sửa được thì file robot về bản cũ và app báo trên khay |
 | R13 | Vẫn dùng được luồng Excel tay như v11 | Nên có | Chọn file Excel UCall → chạy như v11l |
-| R14 | Nhận kết quả bằng webhook UCall thay cho polling | Để sau | — |
-| R15 | Tự đẩy số lên UCall và bật chiến dịch | Để sau | — |
+| R14 | Lấy kết quả qua API/webhook UCall (khi có API key) làm phương án song song | Để sau | — |
+| R15 | Tự đẩy số lên UCall (ưu tiên qua API import_excel/customer vì đơn giản và bền hơn robot) | Để sau | — |
 
 ## 4. Ngoài phạm vi
 - Dùng transcript của UCall thay Whisper.
@@ -60,7 +62,8 @@ Trên trang "Chiến dịch", sếp thêm chiến dịch mới: mã chiến dị
 - G2 (sếp chốt). Cột **Ten** ghi lời khách theo dạng hiện có, mỗi bước một dòng `Tên bước: lời khách` (ghi đè). Cột **ChatLuongKhach** ghi điểm 0–3. Không thấy SĐT thì thêm dòng mới (Ten, SoDienThoai, CampaignID/TenChienDich, ChatLuongKhach); LeadID, nhánh A/B… để hệ thống phân lead của sếp tự điền.
 - G3. Giữ lại "Chờ nghe" khi: có đoạn bị bộ lọc nghi bịa hoặc quá nhỏ, hoặc Claude trả "không đủ thông tin". Khách điểm 3 vẫn đẩy ngay, kèm cờ "cần nghe".
 - G4. Độ trễ ≤ 1 giờ chỉ khi có ít nhất 1 máy bật. Hai máy đều tắt thì việc nằm chờ.
-- G5. API UCall `customer_report` trả được link ghi âm từng bước (listen_blocks), giống cột L–P của file Excel. **Chưa xác minh được, cần API key.** Nếu không có thì phải tách lời khách từ file ghi âm cả cuộc, việc này khó hơn nhiều.
+- G5. Nút Xuất Excel trên web tải thẳng file về (không chỉ gửi email) và file giống mẫu 7/12 (cột L–P link từng bước). **Chưa xác minh, chờ sếp đăng nhập để xem.** Tài khoản UCall đăng nhập được bằng email + mật khẩu (không chỉ Google).
+- G8. Mỗi lượt xuất lấy cuộc trong khoảng thời gian gần đây (ví dụ 2 ngày) rồi lọc trùng theo SĐT + thời gian gọi, vì Excel không chắc có id cuộc.
 - G6. Bộ lọc cuộc như v11 (bỏ cuộc dưới N giây, bỏ khách trả lời dưới N câu) đặt theo từng chiến dịch. Cuộc bị lọc vẫn đẩy CRM, chỉ không chấm điểm.
 - G7. Mỗi máy chỉ xử lý 1 cuộc một lúc (CPU yếu); Claude chấm theo lô tối đa 20 cuộc hoặc mỗi 10 phút.
 
