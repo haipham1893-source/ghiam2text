@@ -1605,13 +1605,96 @@ def segment_names_in(xlsx_path):
         wb.close()
 
 
+class Player:
+    """Phát âm thanh đã tăng âm, tua được tới giây bất kỳ (winsound không tua được nên ghi lại
+    phần còn lại thành file wav mới rồi phát từ đó)."""
+    SR = 16000
+
+    def __init__(self):
+        self.pcm = None
+        self.url = None
+        self.offset = 0.0
+        self.start_t = None
+        self.playing = False
+        self.n = 0
+        self.lock = threading.Lock()
+
+    @property
+    def dur(self):
+        return len(self.pcm) / self.SR if self.pcm is not None else 0.0
+
+    def position(self):
+        if self.playing and self.start_t is not None:
+            p = self.offset + (time.monotonic() - self.start_t)
+            if p >= self.dur:
+                self.playing = False
+                self.offset = self.dur
+                return self.dur
+            return p
+        return self.offset
+
+    def load(self, pcm, url=None):
+        with self.lock:
+            self.pcm = pcm
+            self.url = url
+            self.offset = 0.0
+            self.playing = False
+
+    def _purge(self):
+        if os.name == "nt":
+            try:
+                import winsound
+                winsound.PlaySound(None, 0)
+            except Exception:
+                pass
+
+    def play_from(self, sec=None):
+        import wave
+        with self.lock:
+            if self.pcm is None:
+                return
+            sec = self.offset if sec is None else sec
+            sec = max(0.0, min(float(sec), self.dur))
+            if sec >= self.dur - 0.05:
+                sec = 0.0
+            self._purge()
+            self.n += 1
+            tmp = os.path.join(tempfile.gettempdir(), "ghiam2text_nghe")
+            os.makedirs(tmp, exist_ok=True)
+            dst = os.path.join(tmp, f"seek_{self.n % 3}.wav")
+            part = self.pcm[int(sec * self.SR):]
+            try:
+                with wave.open(dst, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(self.SR)
+                    w.writeframes(part.tobytes())
+            except OSError:
+                return
+            if os.name == "nt":
+                import winsound
+                winsound.PlaySound(dst, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            self.offset = sec
+            self.start_t = time.monotonic()
+            self.playing = True
+
+    def pause(self):
+        with self.lock:
+            self.offset = self.position()
+            self.playing = False
+            self._purge()
+
+    def stop(self):
+        with self.lock:
+            self.playing = False
+            self._purge()
+
+
+PLAYER = Player()
+
+
 def stop_audio():
-    if os.name == "nt":
-        try:
-            import winsound
-            winsound.PlaySound(None, winsound.SND_PURGE)
-        except Exception:
-            pass
+    PLAYER.stop()
 
 
 def row_media(xlsx_path):
@@ -1639,29 +1722,25 @@ def step_text(text, step):
 
 def play_url(url, log=lambda m: None, wanted=lambda: True):
     """Tải đoạn ghi âm, tăng âm cho dễ nghe rồi phát (Windows)."""
-    import wave
     import numpy as np
     tmp = os.path.join(tempfile.gettempdir(), "ghiam2text_nghe")
     os.makedirs(tmp, exist_ok=True)
+    if PLAYER.url == url and PLAYER.pcm is not None:
+        if wanted():
+            PLAYER.play_from(0)
+        return PLAYER.dur
     tag = f"{threading.get_ident()}"
     src = os.path.join(tmp, f"src_{tag}.wav")
-    dst = os.path.join(tmp, f"play_{tag}.wav")
     download(url, src)
     if not wanted():
         return 0.0
     audio = decode_audio(src)
     peak = float(np.max(np.abs(audio))) or 1.0
     pcm = (audio / peak * 0.9 * 32767).astype("<i2")
-    if os.name == "nt":
-        import winsound
-        winsound.PlaySound(None, winsound.SND_PURGE)
-    with wave.open(dst, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(pcm.tobytes())
-    if os.name == "nt" and wanted():
-        winsound.PlaySound(dst, winsound.SND_FILENAME | winsound.SND_ASYNC)
+    if not wanted():
+        return 0.0
+    PLAYER.load(pcm, url)
+    PLAYER.play_from(0)
     return len(audio) / 16000.0
 
 
@@ -2853,6 +2932,78 @@ def gui():
         b_.configure(width=60)
         b_.grid(row=r_, column=c_, columnspan=3 if r_ == 0 else 2, sticky="ew",
                 padx=(0 if c_ == 0 else 3, 0 if c_ + (3 if r_ == 0 else 2) >= 6 else 3), pady=(0, 6))
+    # Thanh thời gian: kéo/bấm để tua, nút tạm dừng / phát tiếp, nhảy lùi/tới 3 giây
+    pbar = ctk.CTkFrame(right, fg_color=("#EEF2F7", "#1E293B"), corner_radius=10)
+    pbar.pack(fill="x", padx=24, pady=(4, 2))
+    pp_btn = ctk.CTkButton(pbar, text="▶", width=40, height=32, font=F(15, "bold"),
+                           fg_color="#0F766E", hover_color="#115E59")
+    pp_btn.pack(side="left", padx=(8, 4), pady=6)
+    back_btn = ctk.CTkButton(pbar, text="↺ 3s", width=48, height=32, font=F(11),
+                             fg_color="#64748B", hover_color="#475569")
+    back_btn.pack(side="left", padx=2, pady=6)
+    fwd_btn = ctk.CTkButton(pbar, text="3s ↻", width=48, height=32, font=F(11),
+                            fg_color="#64748B", hover_color="#475569")
+    fwd_btn.pack(side="left", padx=(2, 8), pady=6)
+    time_lbl = ctk.CTkLabel(pbar, text="0:00 / 0:00", font=F(12), width=86)
+    time_lbl.pack(side="right", padx=(4, 10))
+    seek = ctk.CTkSlider(pbar, from_=0, to=1, number_of_steps=None, height=18,
+                         button_color="#0F766E", progress_color="#14B8A6", button_hover_color="#115E59")
+    seek.set(0)
+    seek.pack(side="left", fill="x", expand=True, padx=4)
+    st["seek_drag"] = False
+
+    def mmss(x):
+        x = max(0, int(round(x)))
+        return f"{x // 60}:{x % 60:02d}"
+
+    def seek_press(_e=None):
+        st["seek_drag"] = True
+
+    def seek_release(_e=None):
+        st["seek_drag"] = False
+        if PLAYER.pcm is not None:
+            PLAYER.play_from(seek.get() * PLAYER.dur)
+
+    def seek_move(v):
+        if PLAYER.dur:
+            time_lbl.configure(text=f"{mmss(float(v) * PLAYER.dur)} / {mmss(PLAYER.dur)}")
+    seek.configure(command=seek_move)
+    seek.bind("<ButtonPress-1>", seek_press, add="+")
+    seek.bind("<ButtonRelease-1>", seek_release, add="+")
+
+    def toggle_pause():
+        if PLAYER.pcm is None:
+            return
+        if PLAYER.playing:
+            PLAYER.pause()
+        else:
+            PLAYER.play_from(None)
+
+    def jump(dsec):
+        if PLAYER.pcm is None:
+            return
+        PLAYER.play_from(max(0.0, PLAYER.position() + dsec))
+    pp_btn.configure(command=toggle_pause)
+    back_btn.configure(command=lambda: jump(-3))
+    fwd_btn.configure(command=lambda: jump(3))
+
+    def tick_player():
+        try:
+            if not right.winfo_exists():
+                return
+            d = PLAYER.dur
+            pos = PLAYER.position()
+            want = "❚❚" if PLAYER.playing else "▶"
+            if pp_btn.cget("text") != want:
+                pp_btn.configure(text=want)
+            if not st["seek_drag"]:
+                seek.set(pos / d if d else 0)
+                time_lbl.configure(text=f"{mmss(pos)} / {mmss(d)}")
+        except Exception:
+            pass
+        right.after(200, tick_player)
+    right.after(300, tick_player)
+
     play_lbl = ctk.CTkLabel(right, text="Ctrl+Space: nghe lại   ·   Enter: lưu và sang đoạn sau", font=F(11),
                             text_color=MUTED, anchor="w")
     play_lbl.pack(fill="x", padx=24, pady=(4, 0))
