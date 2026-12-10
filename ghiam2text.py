@@ -850,6 +850,30 @@ def call_durations(xlsx_path):
         return {}
 
 
+def call_names(xlsx_path):
+    """{dòng: tên khách} lấy từ cột "Tên khách hàng" (hoặc "name") của file Excel gốc."""
+    import openpyxl
+    try:
+        wb = openpyxl.load_workbook(xlsx_path, read_only=True)
+        ws, _, header_row = find_sheet_and_column(wb, xlsx_path)
+        heads = [str(c.value or "").strip().lower()
+                 for c in next(ws.iter_rows(min_row=header_row, max_row=header_row))]
+        col = next((i for i, h in enumerate(heads) if h.startswith("tên khách") or h == "họ tên"), None)
+        if col is None:
+            col = next((i for i, h in enumerate(heads) if h in ("name", "tên")), None)
+        out = {}
+        if col is not None:
+            for r, row in enumerate(ws.iter_rows(min_row=header_row + 1, min_col=col + 1, max_col=col + 1,
+                                                 values_only=True), header_row + 1):
+                v = str(row[0] or "").strip()
+                if v and v != "-":
+                    out[r] = v.title() if (v.islower() or v.isupper()) else v
+        wb.close()
+        return out
+    except Exception:
+        return {}
+
+
 def run(xlsx_path, mode, log, progress, stop_event, script_name=None):
     import openpyxl
     stage("Nhận diện · đang đọc file Excel...")
@@ -2885,10 +2909,10 @@ def gui():
 
     tree_box = tk.Frame(left, bd=0, highlightthickness=0)
     tree_box.pack(fill="both", expand=True, padx=14, pady=(0, 14))
-    tree = ttk.Treeview(tree_box, columns=("row", "dur", "step", "heard"), show="headings",
+    tree = ttk.Treeview(tree_box, columns=("row", "name", "dur", "step", "heard"), show="headings",
                         style="G.Treeview", selectmode="extended")
-    for col, txt, w in (("row", "Dòng", 55), ("dur", "Gọi (giây)", 100), ("step", "Bước", 110),
-                        ("heard", "Phần mềm nghe", 250)):
+    for col, txt, w in (("row", "Dòng", 55), ("name", "Khách hàng", 170), ("dur", "Gọi (s)", 70),
+                        ("step", "Bước", 110), ("heard", "Phần mềm nghe", 220)):
         tree.heading(col, text=txt, anchor="w")
         tree.column(col, width=w, anchor="w", stretch=(col == "heard"))
     tree.tag_configure("done", foreground="#16A34A")
@@ -2900,7 +2924,8 @@ def gui():
 
     right = card(body)
     right.grid(row=0, column=1, sticky="nsew")
-    r_head = ctk.CTkLabel(right, text="Chọn một đoạn bên trái", font=F(20, "bold"), anchor="w")
+    r_head = ctk.CTkLabel(right, text="Chọn một đoạn bên trái", font=F(20, "bold"), anchor="w", justify="left",
+                          wraplength=520)
     r_head.pack(fill="x", padx=24, pady=(22, 0))
     r_reason = ctk.CTkLabel(right, text="", font=F(12), text_color="#B45309", anchor="w", justify="left",
                             wraplength=520)
@@ -3019,6 +3044,7 @@ def gui():
     def load_durs(p):
         if st.get("durs_for") != p:
             st["durs"] = call_durations(p) if p else {}
+            st["names"] = call_names(p) if p else {}
             st["durs_for"] = p
 
     def load_review(force=False):
@@ -3103,8 +3129,8 @@ def gui():
                 continue
             d = dur_of(it)
             tree.insert("", "end", iid=str(it["i"]),
-                        values=(it["row"], f"{d:.0f}" if d is not None else "",
-                                it["step"], (("✓ " + it["fix"]) if it["fix"] else it["heard"])),
+                        values=(it["row"], st.get("names", {}).get(it["row"], ""),
+                                f"{d:.0f}" if d is not None else "", it["step"], (("✓ " + it["fix"]) if it["fix"] else it["heard"])),
                         tags=("done",) if it["fix"] else ())
         shown_items = [it for it in items if not is_short(it, min_sec)]
         done = sum(1 for it in shown_items if it["fix"])
@@ -3146,7 +3172,8 @@ def gui():
         st["cur"] = it
         st["batch"] = []
         d = dur_of(it)
-        r_head.configure(text=f"Dòng {it['row']}  ·  {it['step']}")
+        nm = st.get("names", {}).get(it["row"], "")
+        r_head.configure(text=(nm + "\n" if nm else "") + f"Dòng {it['row']}  ·  {it['step']}")
         r_reason.configure(text="   ·   ".join(x for x in (
             ("Lý do: " + it["reason"]) if it["reason"] else "",
             f"Cuộc gọi dài {d:.0f} giây" if d is not None else "") if x))
