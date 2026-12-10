@@ -20,7 +20,12 @@
 | 6 | Bước nghe lại | Không chặn luồng: cuộc rõ thì đẩy ngay, cuộc cần nghe tạm giữ; sếp sửa xong tự đẩy tiếp |
 | 7 | Phạm vi | Sếp tự đẩy data lên UCall bằng tay; chỉ theo dõi chiến dịch sếp khai báo |
 
-## Câu hỏi lượt 2 (đang chờ, dùng đề xuất làm giả định)
+## Câu hỏi lượt 2 — sếp trả lời 10/12 14:27
+- A. CRM là Google Sheet (mẫu: CRM_DataTong Voucher Vinhomes, tab Leads).
+- B. Chỉ gửi tên, SĐT, điểm.
+- C, D, E: đồng ý đề xuất.
+
+### Nội dung đã hỏi
 - A. Loại link CRM: webhook (đề xuất) / Google Sheet / API có key. Tên CRM, các trường cần.
 - B. Dữ liệu gửi mỗi cuộc; trùng SĐT thì cập nhật.
 - C. Tiêu chí tạm giữ để nghe; khách Nóng vẫn đẩy ngay.

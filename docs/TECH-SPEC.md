@@ -1,4 +1,4 @@
-# TECH-SPEC — GhiAm2Text tự động (v0.1, bản nháp chờ duyệt)
+# TECH-SPEC — GhiAm2Text tự động (v0.2, chờ duyệt)
 
 ## 1. Kiến trúc tổng thể
 
@@ -11,7 +11,7 @@
      nhận cuộc → tải đoạn → Whisper → Claude Max            như máy công ty
             └──────────── gửi kết quả về n8n ───────────────────────┘
                                         │
-                     n8n đẩy lên link CRM của chiến dịch (thử lại khi lỗi)
+                     n8n ghi lên Google Sheet CRM của chiến dịch (thử lại khi lỗi)
 ```
 
 Nguyên tắc: **n8n giữ sự thật**. Hàng chờ, trạng thái, cấu hình chiến dịch và dữ liệu học đều nằm trên n8n. Máy chỉ giữ bản sao để chạy và để nghe lại, nên "2 máy luôn đồng nhất" là nhờ cùng đọc một nguồn. Việc Whisper và Claude Max chạy trên máy (theo quyết định 1 và 4).
@@ -21,7 +21,7 @@ Nguyên tắc: **n8n giữ sự thật**. Hàng chờ, trạng thái, cấu hìn
 |---|---|---|
 | M1 Thu thập UCall | n8n (Schedule 30') | Gọi `customer_report` cho các chiến dịch đang bật, thêm cuộc mới vào bảng Cuộc gọi (khóa trùng = id cuộc UCall) |
 | M2 API điều phối | n8n (Webhook) | Các action cho máy: `config`, `claim`, `heartbeat`, `report`, `review_list`, `review_save`, `campaign_save`, `learn_push/pull` |
-| M3 Đẩy CRM | n8n (gọi từ M2 + Schedule thử lại) | Gửi bản ghi lên link CRM của chiến dịch, ghi kết quả, thử lại tối đa 5 lần |
+| M3 Ghi CRM | n8n (gọi từ M2 + Schedule thử lại) | Node Google Sheets: đọc cột SoDienThoai của tab chiến dịch, tìm dòng, cập nhật Ten (nếu trống) + ChatLuongKhach, hoặc thêm dòng; thử lại tối đa 5 lần |
 | M4 Thợ nghe | App (luồng nền) | Vòng lặp: claim → tải đoạn → Whisper (dùng lại `transcribe_segment`, bộ lọc v3, kịch bản, sửa từ) → báo cáo |
 | M5 Thợ chấm | App (luồng nền) | Gom cuộc đã nghe (≤ 20 hoặc 10 phút), gọi `claude -p` (dùng lại `build_eval_system`/`ask_claude`), báo cáo điểm |
 | M6 Giao diện | App | Thêm trang Tổng quan, trang Chiến dịch; trang Nghe lại đọc từ hàng "Chờ nghe" thay vì file Excel |
@@ -40,7 +40,8 @@ Luồng Excel tay của v11 (R13) giữ nguyên, tách khỏi luồng tự độ
 | script | text | nội dung kịch bản (TU_KHOA/HOI/TRA_LOI như v11) |
 | eval_cfg | text (JSON) | prompt, levels, model như `.danhgia.json` |
 | filters | text (JSON) | `min_call_sec`, `min_answers` |
-| crm_url | string | link CRM (G1: webhook) |
+| crm_sheet_id, crm_tab | string | file Google Sheet CRM + tab (mặc định Leads) |
+| crm_cols | text (JSON) | tên cột: `{"phone":"SoDienThoai","name":"Ten","score":"ChatLuongKhach"}` để đổi được khi file khác cấu trúc |
 | last_polled_at | datetime | mốc `start_at__gt` cho lần hỏi sau |
 | updated_at | datetime | |
 
@@ -88,17 +89,12 @@ Ví dụ báo kết quả nghe:
 ```
 Máy gọi `config` khi khởi động và mỗi 5 phút để lấy chiến dịch, kịch bản, prompt, dữ liệu học (chỉ tải lại khi `updated_at` đổi).
 
-Bản ghi đẩy CRM (G2):
-```json
-{"phone":"0912xxxxxx","name":"Anh Nam","campaign":"Vinhomes T12","called_at":"2026-12-10T09:31:00+07:00",
- "duration_sec":34,"answers":{"Trả lời giá":"giá bao nhiêu em"},"score":8,"level":"Nóng",
- "reason":"Hỏi giá, hẹn xem nhà","recording":"https://…","source":"Tự động","need_review":false}
-```
+Ghi CRM (G2), ví dụ: cuộc SĐT `0985400000`, tên "Anh Nam", điểm 8 → tìm dòng có `SoDienThoai` = `84985400000` trong tab Leads → ghi `ChatLuongKhach` = 8; `Ten` đang có nội dung nên giữ nguyên. Không thấy thì thêm dòng: `Ten`=Anh Nam, `SoDienThoai`=84985400000, `CampaignID`/`TenChienDich` lấy từ chiến dịch, `ChatLuongKhach`=8.
 
 ## 4. Tích hợp ngoài
 - **UCall**: `GET https://admin.ucall.vn/api/company/{slug}/call_campaign/{id}/customer_report?start_at__gt=…&size=100&page=N`, header `x-api-key`. Key lưu thành credential trên n8n, không nằm trong app. Chưa có response mẫu, nên việc lấy link ghi âm từng bước (G5) là rủi ro số 1.
 - **Claude**: `claude -p` gói Max trên từng máy, như v11l. Hết phiên thì app hiện thông báo khay và nút "🔑 Đăng nhập Claude". Nếu cả 2 máy hết phiên thì cuộc dừng ở "Đã nghe", không mất.
-- **CRM**: theo G1. Module M3 tách riêng, nên đổi sang Google Sheet hay API có key chỉ là thay M3.
+- **CRM = Google Sheet**: n8n dùng credential Google (cần cấp quyền Sheets nếu credential hiện tại chỉ có Drive). Sheet có hệ thống phân lead riêng chạy mỗi 15 phút (tab Rules), nên M3 chỉ ghi đúng 2 ô của một dòng, hoặc thêm 1 dòng. Ghi theo lô (gom các cuộc trong 1 lượt) để không chạm hạn mức API Google (60 lần ghi/phút/người dùng).
 - **n8n**: tự host, đã có workflow đồng bộ job v10. Workflow mới tắt lưu lượt chạy thành công.
 
 ## 5. Lỗi, log, trường hợp biên
@@ -120,7 +116,7 @@ Bản ghi đẩy CRM (G2):
 | D2 | Claude Max qua `claude -p` | API key trong n8n | Sếp chốt; không tốn thêm tiền. Đổi lại: cần máy bật và còn phiên đăng nhập |
 | D3 | n8n hỏi UCall mỗi 30' | Webhook UCall | Tài liệu không mô tả payload webhook; polling dễ kiểm soát |
 | D4 | Hàng chờ theo từng cuộc trên Data Table | Job theo file Excel như v10 | Cuộc đến rải rác, chia việc theo cuộc thì 2 máy chia đều, nghe lại từng cuộc |
-| D5 | n8n đẩy CRM | Máy đẩy CRM | Thử lại tập trung, link/khóa CRM không phải lưu trên máy |
+| D5 | n8n ghi Google Sheet | Máy ghi Sheet | Thử lại tập trung, quyền Google chỉ cấp cho n8n, không lưu trên máy |
 | D6 | Máy giữ model Whisper trong RAM khi chạy ẩn | Nạp lại mỗi lần | Nạp model mất vài phút; RAM 16 GB đủ |
 
 ## 8. Rủi ro và điểm chưa chắc
@@ -129,3 +125,5 @@ Bản ghi đẩy CRM (G2):
 3. Kích thước Data Table khi số cuộc lớn (nghìn cuộc/tháng): R12 xóa sau 30 ngày; dữ liệu cũ vẫn còn trên CRM.
 4. Máy công ty tắt ngoài giờ, máy nhà có thể tắt: có lúc không máy nào bật, nên độ trễ không đảm bảo.
 5. Link ghi âm UCall có thể hết hạn: cần kiểm thời hạn khi có API.
+6. SĐT trùng nhiều dòng trong Sheet (cột TrungLap): ghi vào dòng mới nhất (giả định, chờ duyệt).
+7. Hệ thống phân lead của sếp có thể đọc/ghi cùng lúc: chỉ ghi ô, không chèn/xoá dòng giữa bảng.
