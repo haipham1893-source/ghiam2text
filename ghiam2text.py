@@ -1695,6 +1695,16 @@ class ReviewBook:
         """fixes: [(dòng, bước, url, nghe được, câu sếp gõ)]"""
         self.save_fixes([(upsert_review_row(self.rs, r, st_, u, h), t) for r, st_, u, h, t in fixes], log)
 
+    def apply_fixes(self, pairs, log=lambda m: None):
+        """Chỉ ghi vào bảng trong bộ nhớ (không lưu file)."""
+        for i, text in pairs:
+            self.rs.cell(i, 6, text)
+            self.rs.cell(i, 7, None)
+        absorb_corrections(self.ws, self.text_col, self.rs, log)
+
+    def apply_step_fixes(self, fixes, log=lambda m: None):
+        self.apply_fixes([(upsert_review_row(self.rs, r, st_, u, h), t) for r, st_, u, h, t in fixes], log)
+
     def save_fixes(self, pairs, log=lambda m: None):
         for i, text in pairs:
             self.rs.cell(i, 6, text)
@@ -1745,6 +1755,59 @@ def gui():
     q = queue.Queue()
     stop_event = threading.Event()
     st = {"thread": None, "out": None, "running": False, "book": None, "items": [], "cur": None}
+
+    # ---- Lưu câu sửa ở luồng nền để giao diện không bị đứng (file lớn / Excel đang mở file)
+    st["wq"] = queue.Queue()
+    st["w_pending"] = 0
+    st["w_book"] = None
+    st["book_lock"] = threading.Lock()
+
+    def bg_save(book, fn):
+        st["w_pending"] += 1
+        st["w_book"] = book
+        st["wq"].put((book, fn))
+
+    def writer_loop():
+        while True:
+            jobs = [st["wq"].get()]
+            time.sleep(0.4)                     # gom các lần sửa liên tiếp vào một lần lưu
+            while True:
+                try:
+                    jobs.append(st["wq"].get_nowait())
+                except queue.Empty:
+                    break
+            books = []
+            for book, fn in jobs:
+                try:
+                    with st["book_lock"]:
+                        fn(book)
+                except Exception as e:
+                    q.put(("savemsg", f"Lỗi ghi câu sửa: {e}"))
+                if book not in books:
+                    books.append(book)
+            for book in books:
+                warned = False
+                while True:
+                    try:
+                        book.wb.save(book.path)
+                        break
+                    except PermissionError:
+                        if not warned:
+                            q.put(("blocked", True))
+                            q.put(("savemsg", "⚠ File kết quả đang mở trong Excel nên chưa lưu được câu sửa. "
+                                              "Sếp đóng file đó, phần mềm tự lưu lại (vẫn sửa tiếp được)."))
+                            warned = True
+                        time.sleep(5)
+                    except Exception as e:
+                        q.put(("savemsg", f"Lỗi lưu file: {e}"))
+                        break
+                try:
+                    learn_word_fixes(read_learned(), lambda m: q.put(("log", m)))
+                except Exception:
+                    pass
+            st["w_pending"] = max(0, st["w_pending"] - len(jobs))
+            q.put(("saved", len(jobs)))
+    threading.Thread(target=writer_loop, daemon=True).start()
     path_var = tk.StringVar(value=os.environ.get("GHIAM2TEXT_FILE", ""))
     mode_var = tk.StringVar(value="   Chính xác   ")
 
@@ -2245,9 +2308,14 @@ def gui():
             if LIVE.active and LIVE.path == op:
                 LIVE.add_step_fix(r, step, url, heard, text)
             else:
-                book = st["book"] if st["book"] is not None and st["book"].path == op else ReviewBook(op)
-                book.save_step_fixes([(r, step, url, heard, text)], log)
-                st["book"] = None
+                book = st["book"] if st["book"] is not None and st["book"].path == op else None
+                if book is None and st["w_book"] is not None and st["w_book"].path == op:
+                    book = st["w_book"]
+                if book is None:
+                    book = ReviewBook(op)
+                st["book"] = book
+                fx_ = [(r, step, url, heard, text)]
+                bg_save(book, lambda b, f=fx_: b.apply_step_fixes(f, log))
         except Exception as e:
             rdet_msg.configure(text=f"Chưa lưu được: {e}")
             return False
@@ -2305,7 +2373,16 @@ def gui():
             close_editor()
             if txt.strip() and txt.strip() != cur.strip():
                 if save_step(r, step, url, cur, txt):
-                    refresh_results(force=True)
+                    p_ = path_var.get().strip()
+                    if LIVE.active and LIVE.path == out_path_for(p_):
+                        refresh_results(force=True)
+                    else:                       # hiện ngay, file được lưu ở luồng nền
+                        rtree.set(iid, "text", txt.strip())
+                        rtree.set(iid, "guess", "")
+                        st["rfixed"].add(iid)
+                        rtree.item(iid, tags=tuple(rtree.item(iid, "tags")) + ("fixed",))
+                        st["rinfo"][iid] = (r, step, url, info_[3], txt.strip(), "")
+                        layout_buttons()
             if go_next:
                 nx = next_seg_iid(iid)
                 if nx:
@@ -2816,7 +2893,9 @@ def gui():
             r_head.configure(text="Chưa có file kết quả")
             r_msg.configure(text="Chạy chuyển đổi file này trước, rồi quay lại đây.")
             return
-        if st["book"] is None or st["book"].path != op or force:
+        if st["w_pending"] and st["w_book"] is not None and st["w_book"].path == op:
+            st["book"] = st["w_book"]           # còn câu sửa chưa lưu xong: dùng bản trong bộ nhớ
+        elif st["book"] is None or st["book"].path != op or force:
             try:
                 st["book"] = ReviewBook(op)
             except Exception as e:
@@ -2974,7 +3053,8 @@ def gui():
                 for it in group:
                     LIVE.add_fix(it["i"], text)
             else:
-                st["book"].save_fixes([(it["i"], text) for it in group], log)
+                pairs_ = [(it["i"], text) for it in group]
+                bg_save(st["book"], lambda b, pr=pairs_: b.apply_fixes(pr, log))
         except Exception as e:
             r_msg.configure(text=f"Chưa lưu được: {e}")
             return
@@ -2987,7 +3067,9 @@ def gui():
         else:
             fill_list(select_after=nxt or str(group[-1]["i"]), autoplay=bool(nxt))
         r_msg.configure(text=(f"Đã lưu {len(group)} đoạn." if len(group) > 1
-                              else f"Đã lưu dòng {group[0]['row']} · {group[0]['step']}."))
+                              else f"Đã lưu dòng {group[0]['row']} · {group[0]['step']}.")
+                        + ("  ⚠ Chưa ghi được vào file vì file đang mở trong Excel, sếp đóng Excel giúp."
+                           if st.get("save_blocked") else ""))
     save_btn.configure(command=save)
     unclear_btn.configure(command=lambda: save("không nghe rõ"))
 
@@ -3843,6 +3925,17 @@ def gui():
                 elif kind == "evmsg":
                     ok_, msg_ = val
                     ev_msg.configure(text=msg_, text_color="#16A34A" if ok_ else "#DC2626")
+                elif kind == "savemsg":
+                    r_msg.configure(text=val)
+                    rdet_msg.configure(text=val)
+                elif kind == "blocked":
+                    st["save_blocked"] = True
+                elif kind == "saved":
+                    if st.get("save_blocked"):
+                        st["save_blocked"] = False
+                        r_msg.configure(text="✓ Đã lưu các câu sửa vào file.")
+                    if not st["w_pending"]:
+                        st["results_for"] = None if not st.get("editing") else st["results_for"]
                 elif kind == "detmsg":
                     rdet_msg.configure(text=val)
                     if st.get("playing"):
@@ -3982,6 +4075,16 @@ def gui():
             pass
 
     def really_quit():
+        if st["w_pending"]:
+            t0 = st.setdefault("quit_wait_t0", time.time())
+            if time.time() - t0 < 30:
+                info.configure(text="Đang lưu nốt các câu sửa... app sẽ tự tắt.")
+                root.after(300, really_quit)
+                return
+            if not messagebox.askyesno("Ghi Âm → Text", f"Còn {st['w_pending']} câu sửa chưa lưu được (có thể file "
+                                       "kết quả đang mở trong Excel). Vẫn tắt và bỏ các câu đó?"):
+                st.pop("quit_wait_t0", None)
+                return
         icon, st["tray"] = st.get("tray"), None
         if icon is not None:
             try:
