@@ -1178,6 +1178,16 @@ def ask_claude(system_text, user_text, model="sonnet", timeout=600):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def open_claude_login():
+    """Mở cửa sổ `claude auth login` để sếp đăng nhập tài khoản Claude (Max) trên trình duyệt."""
+    import subprocess
+    exe = find_claude()
+    if not exe:
+        raise RuntimeError("Chưa cài Claude Code trên máy này.")
+    flags = 0x00000010 if os.name == "nt" else 0          # CREATE_NEW_CONSOLE: hiện cửa sổ riêng
+    return subprocess.Popen(_claude_cmd(exe, ["auth", "login"]), creationflags=flags)
+
+
 def claude_status():
     """(ok, câu mô tả) để hiện trên giao diện."""
     import subprocess
@@ -1980,6 +1990,9 @@ def gui():
     tray_btn = ctk.CTkButton(side, text="⬇  Ẩn xuống khay", height=34, font=F(12, "bold"), fg_color="#334155",
                              hover_color="#475569", command=lambda: hide_to_tray())
     tray_btn.pack(side="bottom", fill="x", padx=16, pady=(0, 4))
+    login_btn = ctk.CTkButton(side, text="🔑  Đăng nhập Claude", height=34, font=F(12, "bold"),
+                              fg_color="#6D28D9", hover_color="#5B21B6", command=lambda: login_claude())
+    login_btn.pack(side="bottom", fill="x", padx=16, pady=(0, 6))
 
     # Treeview cho hợp giao diện
     style = ttk.Style()
@@ -3612,6 +3625,29 @@ def gui():
         ev_levels.delete(0, "end")
         ev_levels.insert(0, ", ".join(EVAL_DEFAULT_LEVELS))
 
+    def login_claude():
+        if st.get("login_proc") is not None and st["login_proc"].poll() is None:
+            messagebox.showinfo("Ghi Âm → Text", "Cửa sổ đăng nhập Claude đang mở, sếp làm tiếp trong cửa sổ đó.")
+            return
+        try:
+            proc = open_claude_login()
+        except Exception as e:
+            messagebox.showerror("Ghi Âm → Text", f"Không mở được đăng nhập Claude: {e}\n\n"
+                                 "Cài Claude Code: mở PowerShell, chạy  irm https://claude.ai/install.ps1 | iex")
+            return
+        st["login_proc"] = proc
+        log("Đã mở cửa sổ đăng nhập Claude.")
+        messagebox.showinfo("Ghi Âm → Text", "Em đã mở cửa sổ đăng nhập Claude.\n\n"
+                            "Trình duyệt sẽ mở trang đăng nhập: chọn tài khoản Claude (Max) rồi bấm Cho phép "
+                            "(Authorize). Nếu cửa sổ hỏi chọn kiểu tài khoản, chọn Claude account with subscription. "
+                            "Đăng nhập xong cửa sổ đen sẽ báo thành công, phần mềm tự kiểm tra lại.")
+
+        def job():
+            proc.wait()
+            ok, msg = claude_status()
+            q.put(("loginres", (ok, msg)))
+        threading.Thread(target=job, daemon=True).start()
+
     def check_claude():
         ev_msg.configure(text="Đang kiểm tra Claude...", text_color=MUTED)
 
@@ -3656,6 +3692,8 @@ def gui():
                   hover_color="#334155", command=fill_example).pack(side="left", padx=8)
     ctk.CTkButton(eb, text="Kiểm tra Claude", height=38, width=140, font=F(13), fg_color="#475569",
                   hover_color="#334155", command=check_claude).pack(side="left")
+    ctk.CTkButton(eb, text="🔑  Đăng nhập Claude", height=38, width=170, font=F(13), fg_color="#6D28D9",
+                  hover_color="#5B21B6", command=login_claude).pack(side="left", padx=8)
     ctk.CTkButton(eb, text="⭐  Đánh giá file đang chọn", height=38, width=210, font=F(13, "bold"),
                   fg_color="#16A34A", hover_color="#15803D", command=eval_now).pack(side="right")
     ev_msg.pack(fill="x", padx=18, pady=(0, 14))
@@ -4161,6 +4199,11 @@ def gui():
                         st["queue"].append(val)
                         save_queue()
                         fill_queue()
+                elif kind == "loginres":
+                    ok_, msg_ = val
+                    ev_msg.configure(text=msg_, text_color="#16A34A" if ok_ else "#DC2626")
+                    log(("Đăng nhập Claude xong: " if ok_ else "Claude chưa dùng được: ") + msg_)
+                    (messagebox.showinfo if ok_ else messagebox.showwarning)("Ghi Âm → Text", msg_)
                 elif kind == "evmsg":
                     ok_, msg_ = val
                     ev_msg.configure(text=msg_, text_color="#16A34A" if ok_ else "#DC2626")
@@ -4212,7 +4255,13 @@ def gui():
                              "\"Chạy lại Claude\"." if any(k in low_ for k in ("oauth", "login", "log in", "expired",
                                                                              "api key", "authenticat", "đăng nhập"))
                              else "")
-                    messagebox.showerror("Ghi Âm → Text", "Claude đánh giá bị lỗi:\n\n" + val[:400] + hint_)
+                    if hint_:
+                        if messagebox.askyesno("Ghi Âm → Text", "Claude đánh giá bị lỗi:\n\n" + val[:300] +
+                                               "\n\nClaude trên máy này chưa đăng nhập hoặc phiên đăng nhập đã "
+                                               "hết hạn. Mở cửa sổ đăng nhập Claude ngay?"):
+                            login_claude()
+                    else:
+                        messagebox.showerror("Ghi Âm → Text", "Claude đánh giá bị lỗi:\n\n" + val[:400])
                 elif kind == "filelabel":
                     st["stage_path"], st["file_label"] = val
                     st["stage"], st["stage_t0"] = "bắt đầu", time.time()
