@@ -1297,6 +1297,9 @@ def evaluate(xlsx_path, script_name, log, progress, stop_event, force=False, cfg
         save_wb(wb, out_path, log)
         return out_path
     stage(f"Claude đánh giá · chuẩn bị {len(todo)} khách")
+    if force:
+        progress(0, len(todo), (len(todo) + EVAL_BATCH - 1) // EVAL_BATCH * 60)
+    last_err = None
     log(f"Đánh giá bằng Claude ({cfg['model']}): {len(todo)} khách, mỗi lượt {EVAL_BATCH} khách, "
         f"kèm {len(learned_pairs())} câu sếp đã sửa để Claude đoán lại lời khách.")
     system = build_eval_system(cfg, script_name)
@@ -1318,9 +1321,13 @@ def evaluate(xlsx_path, script_name, log, progress, stop_event, force=False, cfg
                 res = _extract_json(ask_claude(system, "Đánh giá các khách sau:\n" + payload, cfg["model"]))
                 break
             except Exception as e:
+                last_err = e
                 log(f"Đánh giá: lượt {b // EVAL_BATCH + 1} lỗi ({e})" + (", thử lại..." if attempt == 0 else ""))
         if res is None:
-            break
+            if done:
+                save_wb(wb, out_path, log)
+            raise RuntimeError(f"Claude lỗi ở lượt {b // EVAL_BATCH + 1}/{nb}, đã xong {done}/{len(todo)} khách: "
+                               f"{last_err}")
         got = 0
         for item in res.get("ket_qua", []):
             try:
@@ -2202,9 +2209,13 @@ def gui():
             try:
                 out = evaluate(p, it.get("script") or "", log, progress, stop_event, force=True, cfg=cfg)
                 q.put(("qstatus", (p, "Tạm dừng" if stop_event.is_set() else "Xong")))
+                st["end_msg"] = ("Đã dừng chạy lại Claude." if stop_event.is_set() else
+                                 "Xong chạy lại Claude cho " + os.path.basename(p) + ". Xem cột Giá trị / Claude đoán ở Kết quả.")
             except Exception as e:
                 log(f"LỖI chạy lại Claude: {e}")
                 q.put(("qstatus", (p, "Xong")))
+                st["end_msg"] = "Chạy lại Claude bị lỗi, xem hộp thông báo / Nhật ký."
+                q.put(("claude_err", str(e)))
             q.put(("end", out))
         st["thread"] = threading.Thread(target=job, daemon=True)
         st["thread"].start()
@@ -2807,6 +2818,7 @@ def gui():
                             evaluate(p, sname, log, progress_sync, stop_event, cfg=cfg)
                         except Exception as e:
                             log(f"LỖI đánh giá: {e}")
+                            q.put(("claude_err", str(e)))
                     elif not cfg["prompt"].strip():
                         log("Job này chưa có hướng dẫn đánh giá khách (bấm \"Sửa đánh giá KH\").")
                 fin = "Tạm dừng" if stop_event.is_set() else "Xong"
@@ -3633,6 +3645,7 @@ def gui():
                                cfg=item_eval(it_) if it_ and it_.get("eval") is not None else None)
             except Exception as e:
                 log(f"LỖI đánh giá: {e}")
+                q.put(("claude_err", str(e)))
             q.put(("end", out))
         st["thread"] = threading.Thread(target=job, daemon=True)
         st["thread"].start()
@@ -4192,6 +4205,14 @@ def gui():
                 elif kind == "stage":
                     st["stage"], st["stage_t0"] = val, time.time()
                     show_stage()
+                elif kind == "claude_err":
+                    low_ = val.lower()
+                    hint_ = ("\n\nClaude trên máy này chưa đăng nhập hoặc phiên đăng nhập đã hết hạn. Mở Command Prompt, "
+                             "gõ  claude  rồi Enter, làm theo hướng dẫn để đăng nhập tài khoản Max, xong bấm lại "
+                             "\"Chạy lại Claude\"." if any(k in low_ for k in ("oauth", "login", "log in", "expired",
+                                                                             "api key", "authenticat", "đăng nhập"))
+                             else "")
+                    messagebox.showerror("Ghi Âm → Text", "Claude đánh giá bị lỗi:\n\n" + val[:400] + hint_)
                 elif kind == "filelabel":
                     st["stage_path"], st["file_label"] = val
                     st["stage"], st["stage_t0"] = "bắt đầu", time.time()
@@ -4217,7 +4238,10 @@ def gui():
                                               "Ghi Âm → Text")
                         except Exception:
                             pass
-                    if stop_event.is_set():
+                    em_ = st.pop("end_msg", None)
+                    if em_:
+                        info.configure(text=em_)
+                    elif stop_event.is_set():
                         info.configure(text="Đã dừng. Bấm Chạy danh sách để chạy tiếp từ chỗ dở.")
                     else:
                         stat_vals["remain"].configure(text="0 phút")
