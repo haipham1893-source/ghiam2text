@@ -2774,10 +2774,15 @@ def gui():
     filt_var = tk.StringVar(value="Chưa nghe")
     ctk.CTkSegmentedButton(topl, values=["Chưa nghe", "Tất cả"], variable=filt_var, font=F(13), height=34,
                            selected_color=ACCENT, command=lambda _v: fill_list()).pack(side="left")
-    count_lbl = ctk.CTkLabel(topl, text="", font=F(12), text_color=MUTED)
-    count_lbl.pack(side="right")
+    step_var = tk.StringVar(value="Mọi bước")
+    step_menu = ctk.CTkOptionMenu(topl, variable=step_var, values=["Mọi bước"], width=170, height=34, font=F(13),
+                                  dropdown_font=F(13), fg_color="#475569", button_color="#334155",
+                                  command=lambda _v: fill_list())
+    step_menu.pack(side="left", padx=10)
     topl2 = ctk.CTkFrame(left, fg_color="transparent")
     topl2.pack(fill="x", padx=14, pady=(0, 6))
+    count_lbl = ctk.CTkLabel(topl2, text="", font=F(12), text_color=MUTED)
+    count_lbl.pack(side="right")
     ctk.CTkLabel(topl2, text="Bỏ qua cuộc gọi dưới", font=F(12)).pack(side="left")
     min_var = tk.StringVar(value=str(read_settings()["min_call_sec"] or ""))
     min_ent = ctk.CTkEntry(topl2, textvariable=min_var, width=52, height=30, font=F(12), justify="center",
@@ -2831,8 +2836,10 @@ def gui():
     fix_entry.pack(fill="x", padx=24)
     rb = ctk.CTkFrame(right, fg_color="transparent")
     rb.pack(fill="x", padx=24, pady=(12, 2))
-    play_btn = ctk.CTkButton(rb, text="▶  Nghe", height=44, width=120, font=F(14, "bold"),
+    play_btn = ctk.CTkButton(rb, text="▶  Nghe", height=44, width=110, font=F(14, "bold"),
                              fg_color=ACCENT, hover_color=ACCENT2)
+    full_btn = ctk.CTkButton(rb, text="▶  Cả cuộc", height=44, width=118, font=F(13, "bold"),
+                             fg_color="#0F766E", hover_color="#115E59")
     save_btn = ctk.CTkButton(rb, text="✓  Lưu (Enter)", height=44, width=140, font=F(14, "bold"),
                              fg_color="#16A34A", hover_color="#15803D")
     unclear_btn = ctk.CTkButton(rb, text="Không nghe rõ", height=44, width=125, font=F(13),
@@ -2840,8 +2847,12 @@ def gui():
     skip_btn = ctk.CTkButton(rb, text="Bỏ qua →", height=44, width=100, font=F(13),
                              fg_color="transparent", border_width=1, text_color=("#334155", "#CBD5E1"),
                              border_color=("#CBD5E1", "#475569"), hover_color=("#E2E8F0", "#334155"))
-    for i_, b_ in enumerate((play_btn, save_btn, unclear_btn, skip_btn)):
-        b_.pack(side="left", padx=(0 if i_ == 0 else 6, 0))
+    for c_ in range(6):
+        rb.grid_columnconfigure(c_, weight=1, uniform="rb")
+    for b_, r_, c_ in ((play_btn, 0, 0), (full_btn, 0, 3), (save_btn, 1, 0), (unclear_btn, 1, 2), (skip_btn, 1, 4)):
+        b_.configure(width=60)
+        b_.grid(row=r_, column=c_, columnspan=3 if r_ == 0 else 2, sticky="ew",
+                padx=(0 if c_ == 0 else 3, 0 if c_ + (3 if r_ == 0 else 2) >= 6 else 3), pady=(0, 6))
     play_lbl = ctk.CTkLabel(right, text="Ctrl+Space: nghe lại   ·   Enter: lưu và sang đoạn sau", font=F(11),
                             text_color=MUTED, anchor="w")
     play_lbl.pack(fill="x", padx=24, pady=(4, 0))
@@ -2920,6 +2931,17 @@ def gui():
         y0 = tree.yview()[0]
         tree.delete(*tree.get_children())
         items = st["items"]
+        steps_ = []
+        for it in items:
+            if it["step"] and it["step"] not in steps_:
+                steps_.append(it["step"])
+        if step_menu.cget("values") != ["Mọi bước"] + steps_:
+            step_menu.configure(values=["Mọi bước"] + steps_)
+        if step_var.get() != "Mọi bước" and step_var.get() not in steps_:
+            step_var.set("Mọi bước")
+        sf = step_var.get()
+        if sf != "Mọi bước":
+            items = [it for it in items if it["step"] == sf]
         min_sec = read_settings()["min_call_sec"]
         n_short = 0
         for it in items:
@@ -2982,6 +3004,7 @@ def gui():
         if it["fix"]:
             fix_entry.insert(0, it["fix"])
         play_btn.configure(state="normal", text="▶  Nghe")
+        full_btn.configure(text="▶  Cả cuộc")
         r_msg.configure(text="")
         fix_entry.focus_set()
 
@@ -3031,6 +3054,31 @@ def gui():
                     q.put(("played", f"Không phát được: {e}"))
         threading.Thread(target=job, daemon=True).start()
     play_btn.configure(command=play)
+
+    def play_full():
+        it = st["cur"] or (st["batch"][0] if st["batch"] else None)
+        if not it:
+            return
+        p = path_var.get().strip()
+        url = media_of(p, int(it["row"]))["full"] if p else None
+        if not url:
+            play_lbl.configure(text="Dòng này không có ghi âm cả cuộc.")
+            return
+        st["play_tok"] += 1
+        tok = st["play_tok"]
+        stop_audio()
+        full_btn.configure(text="⏳  Đang tải")
+
+        def job():
+            try:
+                d = play_url(url, wanted=lambda: st["play_tok"] == tok)
+                if st["play_tok"] == tok:
+                    q.put(("played", f"Cả cuộc dòng {it['row']}: {d:.0f} giây (đã tăng âm)."))
+            except Exception as e:
+                if st["play_tok"] == tok:
+                    q.put(("played", f"Không phát được: {e}"))
+        threading.Thread(target=job, daemon=True).start()
+    full_btn.configure(command=play_full)
 
     def next_after(iids):
         kids = list(tree.get_children())
@@ -3943,6 +3991,7 @@ def gui():
                         layout_buttons()
                 elif kind == "played":
                     play_btn.configure(text="▶  Nghe", state="normal")
+                    full_btn.configure(text="▶  Cả cuộc", state="normal")
                     play_lbl.configure(text=val + "   ·   Ctrl+Space để nghe lại")
                 elif kind == "qstatus":
                     p_, s_ = val
