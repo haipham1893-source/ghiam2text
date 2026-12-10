@@ -1,0 +1,63 @@
+# PRD — GhiAm2Text tự động (v0.1, bản nháp chờ duyệt)
+
+## 1. Bối cảnh và mục tiêu
+Hiện sếp phải xuất Excel từ UCall, mở app, chọn file, chờ nghe, rồi tự chép kết quả sang nơi khác. Bản nâng cấp tự làm toàn bộ việc đó: **UCall gọi xong → hệ thống tự kéo kết quả → Whisper nghe lời khách → Claude chấm điểm → đẩy lên CRM của sếp**. Sếp chỉ còn hai việc: đẩy data lên UCall và nghe lại những cuộc bị giữ.
+
+Đo thành công:
+- Cuộc gọi xong lên CRM trong ≤ 1 giờ, khi có ít nhất 1 máy bật (giả định G4).
+- Sếp không phải mở file Excel nào trong một tuần chạy thật.
+- Không mất cuộc nào, không có cuộc nào bị đẩy trùng: số cuộc trên CRM = số cuộc UCall báo đã gọi xong (trừ những cuộc bị lọc theo quy tắc).
+
+## 2. Người dùng và luồng sử dụng
+Người dùng duy nhất là sếp, dùng trên 2 máy Windows: máy công ty và máy nhà (S9NR82N).
+
+**Luồng 1: tự động (không cần người)**
+1. Sếp đẩy danh sách số lên một chiến dịch UCall đã khai báo, rồi bật chiến dịch.
+2. Cứ 30 phút, n8n hỏi UCall các cuộc mới gọi xong. Mỗi cuộc mới được thêm vào hàng chờ chung.
+3. Một trong hai máy đang bật nhận cuộc đó (khóa lại để máy kia không làm trùng), tải các đoạn ghi âm và chạy Whisper.
+4. Claude (gói Max trên chính máy đó) chấm điểm theo prompt của chiến dịch.
+5. Cuộc rõ ràng thì đẩy ngay lên link CRM của chiến dịch. Cuộc cần nghe thì đánh dấu "Chờ nghe".
+
+**Luồng 2: nghe lại**
+1. App báo có N cuộc "Chờ nghe". Sếp mở trang Nghe lại ở máy nào cũng được.
+2. Sếp nghe và sửa, hoặc bấm "Không nghe rõ".
+3. Bấm xong cuộc thì Claude chấm lại cuộc đó và đẩy lên CRM. Máy kia thấy cùng trạng thái.
+
+**Luồng 3: khai báo chiến dịch**
+Trên trang "Chiến dịch", sếp thêm chiến dịch mới: mã chiến dịch UCall, kịch bản, prompt chấm điểm, link CRM, bật/tắt theo dõi. Khai báo ở máy nào thì máy kia cũng tự có theo.
+
+## 3. Yêu cầu
+| Mã | Mô tả | Ưu tiên | Tiêu chí nghiệm thu |
+|---|---|---|---|
+| R1 | Khai báo chiến dịch (mã UCall, kịch bản, prompt, link CRM, bật/tắt) trên app, đồng bộ 2 máy | Bắt buộc | Thêm chiến dịch X ở máy công ty → trong ≤ 5 phút máy nhà hiện X với đủ trường giống hệt |
+| R2 | Tự kéo cuộc gọi mới từ UCall mỗi 30 phút, chỉ với chiến dịch đang bật theo dõi | Bắt buộc | Chiến dịch có 10 cuộc vừa gọi xong → sau ≤ 30 phút hàng chờ có đúng 10 mục mới; chạy lại lần nữa không sinh mục trùng |
+| R3 | Hàng chờ chung giữa 2 máy, mỗi cuộc chỉ một máy xử lý; máy chết giữa chừng thì sau thời hạn khóa máy kia nhận làm tiếp | Bắt buộc | Bật cả 2 máy với 20 cuộc → mỗi cuộc xử lý đúng 1 lần. Tắt ngang máy A khi đang làm → sau ≤ 20 phút máy B làm tiếp cuộc đó |
+| R4 | Whisper nghe từng đoạn lời khách (link ghi âm từng bước lấy từ API), dùng kịch bản + sửa từ của chiến dịch như v11 | Bắt buộc | Với 30 cuộc mẫu đã có bản sếp sửa, tỉ lệ đoạn đúng không thấp hơn bản v11l trên cùng dữ liệu |
+| R5 | Claude (gói Max, `claude -p` trên máy) chấm điểm 0–10, mức Nóng/Ấm/Lạnh, lý do, đoán lời khách | Bắt buộc | Mỗi cuộc đã nghe có đủ 3 trường điểm/mức/lý do; Claude lỗi (hết phiên, hết hạn mức) thì cuộc chuyển "Lỗi Claude", không mất, app báo sếp đăng nhập |
+| R6 | Đẩy kết quả lên link CRM của chiến dịch; trùng SĐT thì cập nhật | Bắt buộc | Cuộc đã chấm → bản ghi xuất hiện trên CRM với đủ trường ở mục 5 BRIEF; đẩy lại lần 2 không tạo bản ghi mới |
+| R7 | Tự giữ cuộc "Chờ nghe" theo quy tắc (giả định G3), không chặn các cuộc khác | Bắt buộc | Cuộc có đoạn nghi bịa → trạng thái "Chờ nghe", không lên CRM; các cuộc khác vẫn lên CRM |
+| R8 | Nghe lại cuộc "Chờ nghe" ở máy nào cũng được; xong thì Claude chấm lại và đẩy CRM | Bắt buộc | Sửa 1 cuộc ở máy nhà → ≤ 5 phút sau CRM có bản ghi; máy công ty hiện cuộc đó "Đã đẩy" |
+| R9 | App chạy ẩn ở khay, tự khởi động cùng Windows, tự nhận việc khi rảnh | Bắt buộc | Khởi động lại máy, không bấm gì → app nằm ở khay và nhận việc trong ≤ 5 phút |
+| R10 | Đẩy lỗi thì tự thử lại (tối đa 5 lần, giãn cách tăng dần), sau đó báo sếp | Bắt buộc | Tắt link CRM → cuộc ở "Lỗi đẩy", thử lại theo lịch; bật lại → lên CRM, không trùng |
+| R11 | Trang tổng quan: số cuộc theo trạng thái (Chờ / Đang nghe / Chờ nghe / Đã đẩy / Lỗi) theo chiến dịch, máy nào đang làm gì | Nên có | Số trên trang khớp với hàng chờ trên n8n |
+| R12 | Giữ lượng dữ liệu n8n nhỏ: không lưu lượt chạy thành công, xóa mục đã đẩy xong sau 30 ngày | Nên có | Sau 1 tuần chạy, số lượt chạy được lưu trên n8n chỉ gồm lượt lỗi |
+| R13 | Vẫn dùng được luồng Excel tay như v11 | Nên có | Chọn file Excel UCall → chạy như v11l |
+| R14 | Nhận kết quả bằng webhook UCall thay cho polling | Để sau | — |
+| R15 | Tự đẩy số lên UCall và bật chiến dịch | Để sau | — |
+
+## 4. Ngoài phạm vi
+- Dùng transcript của UCall thay Whisper.
+- Dùng Claude API key (tính phí theo lượt).
+- Chạy Whisper trên cloud hoặc trên server n8n.
+- Huấn luyện lại model Whisper. Việc "học" vẫn chỉ qua sửa từ + gợi ý prompt như v11.
+- Adahub CRM (trừ khi chính link CRM của sếp là Adahub).
+- Điện thoại / web để nghe lại; chỉ trên app Windows.
+
+## 5. Giả định chờ duyệt
+- G1. Link CRM là webhook nhận JSON (POST). Nếu là Google Sheet hay API có key thì chỉ đổi module đẩy (xem TECH-SPEC).
+- G2. Trường gửi mỗi cuộc: SĐT, tên khách, chiến dịch, thời gian gọi, thời lượng, lời khách từng bước, điểm, mức, lý do, link ghi âm cả cuộc, trạng thái (Tự động / Sếp đã sửa). Khóa trùng = SĐT + chiến dịch.
+- G3. Giữ lại "Chờ nghe" khi: có đoạn bị bộ lọc nghi bịa hoặc quá nhỏ, hoặc Claude trả "không đủ thông tin". Khách mức Nóng vẫn đẩy ngay, kèm cờ "cần nghe".
+- G4. Độ trễ ≤ 1 giờ chỉ khi có ít nhất 1 máy bật. Hai máy đều tắt thì việc nằm chờ.
+- G5. API UCall `customer_report` trả được link ghi âm từng bước (listen_blocks), giống cột L–P của file Excel. **Chưa xác minh được, cần API key.** Nếu không có thì phải tách lời khách từ file ghi âm cả cuộc, việc này khó hơn nhiều.
+- G6. Bộ lọc cuộc như v11 (bỏ cuộc dưới N giây, bỏ khách trả lời dưới N câu) đặt theo từng chiến dịch. Cuộc bị lọc vẫn đẩy CRM, chỉ không chấm điểm.
+- G7. Mỗi máy chỉ xử lý 1 cuộc một lúc (CPU yếu); Claude chấm theo lô tối đa 20 cuộc hoặc mỗi 10 phút.
