@@ -1,4 +1,4 @@
-# PRD — GhiAm2Text tự động (v0.2, chờ duyệt)
+# PRD — GhiAm2Text tự động (v0.3, đã duyệt 10/12/2026)
 
 ## 1. Bối cảnh và mục tiêu
 Hiện sếp phải xuất Excel từ UCall, mở app, chọn file, chờ nghe, rồi tự chép kết quả sang nơi khác. Bản nâng cấp tự làm toàn bộ việc đó: **UCall gọi xong → hệ thống tự kéo kết quả → Whisper nghe lời khách → Claude chấm điểm → ghi lên Google Sheet CRM của sếp** (ví dụ file "CRM_DataTong Voucher Vinhomes", tab Leads). Sếp chỉ còn hai việc: đẩy data lên UCall và nghe lại những cuộc bị giữ.
@@ -33,8 +33,8 @@ Trên trang "Chiến dịch", sếp thêm chiến dịch mới: mã chiến dị
 | R2 | Tự kéo cuộc gọi mới từ UCall mỗi 30 phút, chỉ với chiến dịch đang bật theo dõi | Bắt buộc | Chiến dịch có 10 cuộc vừa gọi xong → sau ≤ 30 phút hàng chờ có đúng 10 mục mới; chạy lại lần nữa không sinh mục trùng |
 | R3 | Hàng chờ chung giữa 2 máy, mỗi cuộc chỉ một máy xử lý; máy chết giữa chừng thì sau thời hạn khóa máy kia nhận làm tiếp | Bắt buộc | Bật cả 2 máy với 20 cuộc → mỗi cuộc xử lý đúng 1 lần. Tắt ngang máy A khi đang làm → sau ≤ 20 phút máy B làm tiếp cuộc đó |
 | R4 | Whisper nghe từng đoạn lời khách (link ghi âm từng bước lấy từ API), dùng kịch bản + sửa từ của chiến dịch như v11 | Bắt buộc | Với 30 cuộc mẫu đã có bản sếp sửa, tỉ lệ đoạn đúng không thấp hơn bản v11l trên cùng dữ liệu |
-| R5 | Claude (gói Max, `claude -p` trên máy) chấm điểm 0–10, mức Nóng/Ấm/Lạnh, lý do, đoán lời khách | Bắt buộc | Mỗi cuộc đã nghe có đủ 3 trường điểm/mức/lý do; Claude lỗi (hết phiên, hết hạn mức) thì cuộc chuyển "Lỗi Claude", không mất, app báo sếp đăng nhập |
-| R6 | Ghi lên Google Sheet CRM của chiến dịch: tìm dòng theo SĐT (chuẩn hoá 0xxx/84xxx), ghi Tên + Điểm; không thấy SĐT thì thêm dòng mới | Bắt buộc | Cuộc SĐT 0985400000 đã chấm 8 → dòng có SoDienThoai 84985400000 có điểm 8 ở cột điểm; ghi lại lần 2 không sinh dòng mới; không đụng các cột khác |
+| R5 | Claude (gói Max, `claude -p` trên máy) chấm điểm theo thang 0–3 của sếp (mục 6), kèm lý do và đoán lời khách | Bắt buộc | Mỗi cuộc đã nghe có điểm ∈ {0,1,2,3} + lý do; khách hỏi giá → 2; khách hẹn gọi lại/kết bạn Zalo → 1; Claude lỗi (hết phiên, hết hạn mức) thì cuộc chuyển "Lỗi Claude", không mất, app báo sếp đăng nhập |
+| R6 | Ghi lên Google Sheet CRM của chiến dịch: tìm dòng theo SĐT (chuẩn hoá 0xxx/84xxx), ghi lời khách vào cột Ten + điểm vào ChatLuongKhach; không thấy SĐT thì thêm dòng mới | Bắt buộc | Cuộc SĐT 0985400000 chấm 2 → dòng có SoDienThoai 84985400000 có ChatLuongKhach = 2 và Ten = lời khách từng bước; ghi lại lần 2 không sinh dòng mới; không đụng các cột khác |
 | R7 | Tự giữ cuộc "Chờ nghe" theo quy tắc (giả định G3), không chặn các cuộc khác | Bắt buộc | Cuộc có đoạn nghi bịa → trạng thái "Chờ nghe", không lên CRM; các cuộc khác vẫn lên CRM |
 | R8 | Nghe lại cuộc "Chờ nghe" ở máy nào cũng được; xong thì Claude chấm lại và đẩy CRM | Bắt buộc | Sửa 1 cuộc ở máy nhà → ≤ 5 phút sau CRM có bản ghi; máy công ty hiện cuộc đó "Đã đẩy" |
 | R9 | App chạy ẩn ở khay, tự khởi động cùng Windows, tự nhận việc khi rảnh | Bắt buộc | Khởi động lại máy, không bấm gì → app nằm ở khay và nhận việc trong ≤ 5 phút |
@@ -57,9 +57,18 @@ Trên trang "Chiến dịch", sếp thêm chiến dịch mới: mã chiến dị
 
 ## 5. Giả định chờ duyệt
 - G1. CRM là Google Sheet. Mỗi chiến dịch khai báo: link file + tên tab (mặc định "Leads"). Khóa tìm = cột SoDienThoai, so sau khi chuẩn hoá (0xxx ↔ 84xxx).
-- G2. Chỉ ghi 3 thứ: Tên, SĐT, Điểm. Điểm 0–10 ghi vào cột **ChatLuongKhach** (đang trống). Cột **Ten** chỉ ghi khi đang trống, vì hiện cột này đang chứa lời khách dạng "Dùng hay bán: …" do hệ thống cũ ghi. Không thấy SĐT thì thêm dòng mới với Ten, SoDienThoai, ChatLuongKhach, CampaignID/TenChienDich của chiến dịch; các cột khác (LeadID, nhánh A/B…) để hệ thống phân lead của sếp tự điền.
-- G3. Giữ lại "Chờ nghe" khi: có đoạn bị bộ lọc nghi bịa hoặc quá nhỏ, hoặc Claude trả "không đủ thông tin". Khách mức Nóng vẫn đẩy ngay, kèm cờ "cần nghe".
+- G2 (sếp chốt). Cột **Ten** ghi lời khách theo dạng hiện có, mỗi bước một dòng `Tên bước: lời khách` (ghi đè). Cột **ChatLuongKhach** ghi điểm 0–3. Không thấy SĐT thì thêm dòng mới (Ten, SoDienThoai, CampaignID/TenChienDich, ChatLuongKhach); LeadID, nhánh A/B… để hệ thống phân lead của sếp tự điền.
+- G3. Giữ lại "Chờ nghe" khi: có đoạn bị bộ lọc nghi bịa hoặc quá nhỏ, hoặc Claude trả "không đủ thông tin". Khách điểm 3 vẫn đẩy ngay, kèm cờ "cần nghe".
 - G4. Độ trễ ≤ 1 giờ chỉ khi có ít nhất 1 máy bật. Hai máy đều tắt thì việc nằm chờ.
 - G5. API UCall `customer_report` trả được link ghi âm từng bước (listen_blocks), giống cột L–P của file Excel. **Chưa xác minh được, cần API key.** Nếu không có thì phải tách lời khách từ file ghi âm cả cuộc, việc này khó hơn nhiều.
 - G6. Bộ lọc cuộc như v11 (bỏ cuộc dưới N giây, bỏ khách trả lời dưới N câu) đặt theo từng chiến dịch. Cuộc bị lọc vẫn đẩy CRM, chỉ không chấm điểm.
 - G7. Mỗi máy chỉ xử lý 1 cuộc một lúc (CPU yếu); Claude chấm theo lô tối đa 20 cuộc hoặc mỗi 10 phút.
+
+## 6. Thang điểm (sếp quy định 10/12/2026)
+| Điểm | Ý nghĩa |
+|---|---|
+| 0 | Bỏ đi: không quan tâm, không trả lời, máy bận… |
+| 1 | Quan tâm hời hợt: kết bạn Zalo, hẹn gọi lại sau |
+| 2 | Có quan tâm: hỏi giá cả, vị trí |
+| 3 | Quan tâm và có nhu cầu mua |
+Thang này là mặc định cho mọi chiến dịch; prompt từng chiến dịch có thể thêm ví dụ riêng nhưng không đổi thang.

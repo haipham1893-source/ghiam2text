@@ -1,4 +1,4 @@
-# TECH-SPEC — GhiAm2Text tự động (v0.2, chờ duyệt)
+# TECH-SPEC — GhiAm2Text tự động (v0.3, đã duyệt 10/12/2026)
 
 ## 1. Kiến trúc tổng thể
 
@@ -21,7 +21,7 @@ Nguyên tắc: **n8n giữ sự thật**. Hàng chờ, trạng thái, cấu hìn
 |---|---|---|
 | M1 Thu thập UCall | n8n (Schedule 30') | Gọi `customer_report` cho các chiến dịch đang bật, thêm cuộc mới vào bảng Cuộc gọi (khóa trùng = id cuộc UCall) |
 | M2 API điều phối | n8n (Webhook) | Các action cho máy: `config`, `claim`, `heartbeat`, `report`, `review_list`, `review_save`, `campaign_save`, `learn_push/pull` |
-| M3 Ghi CRM | n8n (gọi từ M2 + Schedule thử lại) | Node Google Sheets: đọc cột SoDienThoai của tab chiến dịch, tìm dòng, cập nhật Ten (nếu trống) + ChatLuongKhach, hoặc thêm dòng; thử lại tối đa 5 lần |
+| M3 Ghi CRM | n8n (gọi từ M2 + Schedule thử lại) | Node Google Sheets: đọc cột SoDienThoai của tab chiến dịch, tìm dòng, ghi Ten (lời khách) + ChatLuongKhach, hoặc thêm dòng; thử lại tối đa 5 lần |
 | M4 Thợ nghe | App (luồng nền) | Vòng lặp: claim → tải đoạn → Whisper (dùng lại `transcribe_segment`, bộ lọc v3, kịch bản, sửa từ) → báo cáo |
 | M5 Thợ chấm | App (luồng nền) | Gom cuộc đã nghe (≤ 20 hoặc 10 phút), gọi `claude -p` (dùng lại `build_eval_system`/`ask_claude`), báo cáo điểm |
 | M6 Giao diện | App | Thêm trang Tổng quan, trang Chiến dịch; trang Nghe lại đọc từ hàng "Chờ nghe" thay vì file Excel |
@@ -38,10 +38,10 @@ Luồng Excel tay của v11 (R13) giữ nguyên, tách khỏi luồng tự độ
 | name | string | tên hiển thị |
 | enabled | bool | đang theo dõi |
 | script | text | nội dung kịch bản (TU_KHOA/HOI/TRA_LOI như v11) |
-| eval_cfg | text (JSON) | prompt, levels, model như `.danhgia.json` |
+| eval_cfg | text (JSON) | prompt riêng + ví dụ, model (thang điểm cố định 0–3) |
 | filters | text (JSON) | `min_call_sec`, `min_answers` |
 | crm_sheet_id, crm_tab | string | file Google Sheet CRM + tab (mặc định Leads) |
-| crm_cols | text (JSON) | tên cột: `{"phone":"SoDienThoai","name":"Ten","score":"ChatLuongKhach"}` để đổi được khi file khác cấu trúc |
+| crm_cols | text (JSON) | tên cột: `{"phone":"SoDienThoai","answers":"Ten","score":"ChatLuongKhach"}` để đổi được khi file khác cấu trúc |
 | last_polled_at | datetime | mốc `start_at__gt` cho lần hỏi sau |
 | updated_at | datetime | |
 
@@ -58,7 +58,7 @@ Luồng Excel tay của v11 (R13) giữ nguyên, tách khỏi luồng tự độ
 | lock_by, lock_at | string, datetime | máy đang giữ, hết hạn 20 phút |
 | heard | text (JSON) | `{"Trả lời giá":{"text":"…","flag":"nghi_bia"}}` |
 | fixed | text (JSON) | lời sếp sửa từng bước |
-| score, level, reason, guess | int, string, text, text | kết quả Claude |
+| score, reason, guess | int (0–3), text, text | kết quả Claude (thang PRD mục 6) |
 | hold_reason | string | lý do giữ "Chờ nghe" |
 | crm_tries, crm_error, pushed_at | int, string, datetime | |
 | updated_at | datetime | |
@@ -89,7 +89,8 @@ Ví dụ báo kết quả nghe:
 ```
 Máy gọi `config` khi khởi động và mỗi 5 phút để lấy chiến dịch, kịch bản, prompt, dữ liệu học (chỉ tải lại khi `updated_at` đổi).
 
-Ghi CRM (G2), ví dụ: cuộc SĐT `0985400000`, tên "Anh Nam", điểm 8 → tìm dòng có `SoDienThoai` = `84985400000` trong tab Leads → ghi `ChatLuongKhach` = 8; `Ten` đang có nội dung nên giữ nguyên. Không thấy thì thêm dòng: `Ten`=Anh Nam, `SoDienThoai`=84985400000, `CampaignID`/`TenChienDich` lấy từ chiến dịch, `ChatLuongKhach`=8.
+Ghi CRM (G2), ví dụ: cuộc SĐT `0985400000`, điểm 2 → tìm dòng có `SoDienThoai` = `84985400000` trong tab Leads → ghi `Ten` = `Trả lời giá: giá bao nhiêu em
+Nhu cầu: để anh xem`, `ChatLuongKhach` = 2. Không thấy thì thêm dòng với `SoDienThoai`, `Ten`, `CampaignID`/`TenChienDich` của chiến dịch, `ChatLuongKhach`.
 
 ## 4. Tích hợp ngoài
 - **UCall**: `GET https://admin.ucall.vn/api/company/{slug}/call_campaign/{id}/customer_report?start_at__gt=…&size=100&page=N`, header `x-api-key`. Key lưu thành credential trên n8n, không nằm trong app. Chưa có response mẫu, nên việc lấy link ghi âm từng bước (G5) là rủi ro số 1.
