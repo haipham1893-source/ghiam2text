@@ -1,0 +1,15 @@
+# Model, môi trường, bản đóng gói
+models/
+.venv/
+dist/
+build/
+*.spec
+__pycache__/
+# Dữ liệu khách hàng và cài đặt riêng từng máy (có mã ghép máy)
+*.xlsx
+*.ghiamjob
+kich_ban/
+job_nhan/
+du_lieu_hoc.tsv
+sua_tu.txt
+*.log
