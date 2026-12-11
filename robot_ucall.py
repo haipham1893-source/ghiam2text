@@ -24,9 +24,13 @@ SELECTORS = {
     "email": ["input[type=email]", "input[name=email]", "input[placeholder*='mail' i]"],
     "password": ["input[type=password]", "input[name=password]"],
     "login_button": ["button[type=submit]", "role=button[name=/^Đăng nhập$/]"],
-    "logged_in_marker": ["text=/Chiến dịch|Dashboard|Tổng quan/"],
-    # Trang báo cáo chiến dịch (sếp dán link trang này vào phần cài đặt chiến dịch)
-    "export_button": ["role=button[name=/Xuất|Export|Tải xuống|Download/i]", "text=/Xuất Excel|Xuất file|Export/i"],
+    "logged_in_marker": ["text=/Chiến dịch Callbot|Xuất báo cáo|Tổng quan/"],
+    # Trang báo cáo chiến dịch, dạng (xem 11/12/2026):
+    # https://app.ucall.vn/dashboard/<công ty>/campaigns/call_v3/<id chiến dịch>/report/detail
+    # Tab "Chi tiết", nút "Xuất báo cáo" góc phải trên bảng; bộ lọc trên trang (vd "Có phản hồi bot")
+    # có thể ảnh hưởng file xuất.
+    "export_button": ["role=button[name=/Xuất báo cáo/i]", "text=/^\\s*Xuất báo cáo\\s*$/",
+                      "role=button[name=/Xuất|Export|Tải xuống|Download/i]"],
     "export_confirm": ["role=button[name=/^(Xuất|Đồng ý|OK|Tải xuống|Xác nhận)$/i]"],
 }
 
