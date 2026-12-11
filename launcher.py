@@ -18,7 +18,9 @@ def _keep_imports():
     """Không bao giờ chạy: chỉ để PyInstaller gom đủ thư viện vào vỏ."""
     import faster_whisper, ctranslate2, av, numpy, openpyxl, customtkinter, pystray, PIL  # noqa
     import keyring, playwright.sync_api, tkinter, tkinter.ttk, tkinter.filedialog, tkinter.messagebox  # noqa
-    import winsound, wave, zipfile, hashlib, difflib, uuid, ctypes, json, urllib.request  # noqa
+    import winsound, wave, zipfile, hashlib, difflib, uuid, ctypes, json, urllib.request, urllib.error  # noqa
+    import argparse, base64, collections, datetime, importlib, io, queue, socket, tempfile, threading, csv  # noqa
+    import openpyxl.styles, openpyxl.utils, logging, email, http.client, ssl, unicodedata, math, random  # noqa
 
 
 def app_dir():
