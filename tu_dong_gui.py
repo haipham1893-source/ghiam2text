@@ -471,7 +471,10 @@ def build(G, ui):
                             hover_color="#475569", command=lambda: update_click())
     upd_btn.pack(side="bottom", fill="x", padx=16, pady=(0, 6))
 
-    def check_update(silent=True):
+    UPD_STEPS = ["Kiểm tra bản mới trên máy chủ", "Tải gói cập nhật", "Kiểm tra gói (mã kiểm tra, cú pháp)",
+                 "Sao lưu bản đang chạy và thay file", "Mở lại phần mềm"]
+
+    def check_update(silent=True, then=None):
         def work():
             return T.check_release(G.auto_store(), G.APP_VERSION)
 
@@ -480,38 +483,115 @@ def build(G, ui):
             if rel:
                 upd_btn.configure(text=f"⬆  Cập nhật bản {rel.get('version')}", fg_color="#EA580C",
                                   hover_color="#C2410C")
-            elif not silent:
-                mb.showinfo("Cập nhật", f"Đang dùng bản mới nhất ({G.APP_VERSION}).")
-        bg(work, done, (lambda e: None) if silent else (lambda e: mb.showwarning("Cập nhật", f"Chưa kiểm tra được: {e}")))
+            else:
+                upd_btn.configure(text="⬆  Kiểm tra cập nhật", fg_color="#334155", hover_color="#475569")
+            if then:
+                then(rel)
+        bg(work, done, (lambda e: then(e) if then else None))
 
     def update_click():
-        rel = st["rel"]
-        if not rel:
-            check_update(silent=False)
-            return
-        notes = rel.get("notes") or ""
-        if not mb.askyesno("Cập nhật", f"Cập nhật lên bản {rel.get('version')}?\n\n{notes}\n\n"
-                           "Phần mềm sẽ tự mở lại. Kịch bản, cài đặt, dữ liệu học giữ nguyên."):
-            return
-        if not os.environ.get("GHIAM_LAUNCHER"):
-            mb.showwarning("Cập nhật", "Bản đang chạy chưa có vỏ cập nhật (bản cũ). Sếp nhờ Claude cài bản đầy đủ "
-                           "một lần, các lần sau bấm nút này là xong.")
-            return
-        upd_btn.configure(text="Đang tải bản mới...", state="disabled")
+        """Hộp cập nhật có các bước và thanh tiến trình, báo rõ từng bước."""
+        win = ctk.CTkToplevel(root)
+        win.title("Cập nhật phiên bản")
+        win.geometry("480x380")
+        win.transient(root)
+        win.grab_set()
+        head = ctk.CTkLabel(win, text=f"Đang dùng bản {G.APP_VERSION}", font=F(15, "bold"), anchor="w")
+        head.pack(fill="x", padx=20, pady=(16, 4))
+        bar = ctk.CTkProgressBar(win, height=10)
+        bar.pack(fill="x", padx=20, pady=6)
+        bar.set(0)
+        rows = []
+        for t in UPD_STEPS:
+            l = ctk.CTkLabel(win, text="○  " + t, font=F(12), anchor="w", text_color=MUTED)
+            l.pack(fill="x", padx=24, pady=1)
+            rows.append(l)
+        note = ctk.CTkLabel(win, text="", font=F(12), anchor="w", justify="left", wraplength=430)
+        note.pack(fill="x", padx=20, pady=(8, 4))
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill="x", padx=20, pady=10, side="bottom")
 
-        def work():
-            return T.apply_release(G.auto_store(), rel, G.code_dir(), G.launcher_version())
+        def close():
+            try:
+                win.grab_release()
+                win.destroy()
+            except Exception:
+                pass
 
-        def done(text):
-            mb.showinfo("Cập nhật", text)
-            stop()
-            subprocess.Popen([sys.executable] + [a for a in sys.argv[1:] if a != "--an"])
-            root.after(300, root.destroy)
+        def mark(i, state):
+            icon, color = {"run": ("✱", "#2563EB"), "ok": ("✓", "#16A34A"), "err": ("✗", "#DC2626"),
+                           "todo": ("○", MUTED)}[state]
+            rows[i].configure(text=f"{icon}  {UPD_STEPS[i]}", text_color=color)
+            done_n = sum(1 for r in rows if r.cget("text").startswith("✓"))
+            bar.set(done_n / len(UPD_STEPS))
 
-        def err(e):
-            upd_btn.configure(text=f"⬆  Cập nhật bản {rel.get('version')}", state="normal")
-            mb.showerror("Cập nhật", str(e))
-        bg(work, done, err)
+        def fail(i, e):
+            mark(i, "err")
+            note.configure(text=f"Chưa cập nhật được: {e}\nBản đang chạy giữ nguyên.", text_color="#DC2626")
+            ctk.CTkButton(btns, text="Đóng", width=100, command=close).pack(side="right")
+
+        def checked(rel):
+            if isinstance(rel, Exception):
+                fail(0, rel)
+                return
+            mark(0, "ok")
+            if not rel:
+                for i in range(1, len(UPD_STEPS)):
+                    rows[i].pack_forget()
+                bar.set(1)
+                note.configure(text=f"Đang dùng bản mới nhất ({G.APP_VERSION}).", text_color="#16A34A")
+                ctk.CTkButton(btns, text="Đóng", width=100, command=close).pack(side="right")
+                return
+            head.configure(text=f"Có bản mới {rel.get('version')} (đang dùng {G.APP_VERSION})")
+            note.configure(text=(rel.get("notes") or "") + "\n\nKịch bản, cài đặt, dữ liệu học giữ nguyên. "
+                           "Việc đang dở sẽ làm tiếp sau khi mở lại.", text_color="#0F172A")
+            if not os.environ.get("GHIAM_LAUNCHER"):
+                fail(1, "bản đang chạy chưa có vỏ cập nhật (bản cũ), cần cài bản đầy đủ một lần")
+                return
+
+            def go():
+                for w in btns.winfo_children():
+                    w.destroy()
+                win.protocol("WM_DELETE_WINDOW", lambda: None)      # đang thay file thì không cho đóng
+                mark(1, "run")
+                cur = {"i": 1}
+
+                def prog(i):
+                    def ui_():
+                        if i == 1:
+                            mark(1, "run")
+                        elif i == 2:
+                            mark(1, "ok"); mark(2, "run")
+                        elif i == 3:
+                            mark(2, "ok"); mark(3, "run")
+                        elif i == 4:
+                            mark(3, "ok"); mark(4, "run")
+                        cur["i"] = min(i, 4)
+                    q.put(("ui", ui_))
+
+                def work():
+                    return T.apply_release(G.auto_store(), rel, G.code_dir(), G.launcher_version(), prog)
+
+                def done(text):
+                    note.configure(text="Đã thay xong. Phần mềm đang mở lại...", text_color="#16A34A")
+                    stop()
+
+                    def restart():
+                        subprocess.Popen([sys.executable] + [a for a in sys.argv[1:] if a != "--an"])
+                        root.destroy()
+                    root.after(1200, restart)
+
+                def err(e):
+                    win.protocol("WM_DELETE_WINDOW", close)
+                    fail(cur["i"], e)
+                bg(work, done, err)
+            ctk.CTkButton(btns, text=f"⬆  Cập nhật lên {rel.get('version')}", width=180, height=36,
+                          font=F(13, "bold"), fg_color="#EA580C", hover_color="#C2410C", command=go).pack(side="right")
+            ctk.CTkButton(btns, text="Để sau", width=90, height=36, fg_color="transparent", border_width=1,
+                          text_color=("#0F172A", "#E2E8F0"), command=close).pack(side="right", padx=8)
+
+        mark(0, "run")
+        check_update(silent=True, then=checked)
 
     def periodic_update_check():
         check_update(silent=True)

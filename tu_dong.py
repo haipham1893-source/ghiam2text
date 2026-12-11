@@ -650,9 +650,10 @@ def check_release(store, current):
     return None
 
 
-def apply_release(store, rel, code_dir, launcher_version):
+def apply_release(store, rel, code_dir, launcher_version, progress=None):
     """Tải gói .zip bản mới qua n8n, kiểm sha256, sao lưu bản đang chạy rồi thay file.
-    Trả về câu báo. Lỗi thì raise, file đang chạy giữ nguyên."""
+    progress(bước 1..4) báo tiến trình. Trả về câu báo. Lỗi thì raise, file đang chạy giữ nguyên."""
+    progress = progress or (lambda i: None)
     import io
     import shutil
     import zipfile
@@ -660,7 +661,9 @@ def apply_release(store, rel, code_dir, launcher_version):
     if launcher_version < need:
         raise RuntimeError(f"Bản {rel.get('version')} cần cài bản đầy đủ mới (thêm thư viện). "
                            "Sếp nhờ Claude cài lại bản đầy đủ.")
+    progress(1)
     data = store.file(rel["drive_id"])
+    progress(2)
     if hashlib.sha256(data).hexdigest() != rel.get("sha256"):
         raise RuntimeError("File tải về bị hỏng (sai mã kiểm tra), chưa cập nhật. Thử lại sau.")
     z = zipfile.ZipFile(io.BytesIO(data))
@@ -670,6 +673,7 @@ def apply_release(store, rel, code_dir, launcher_version):
     for n in names:
         if n.endswith(".py"):
             compile(z.read(n).decode("utf-8"), n, "exec")      # hỏng cú pháp thì không thay
+    progress(3)
     os.makedirs(code_dir, exist_ok=True)
     bak = os.path.join(code_dir, "_truoc_cap_nhat")
     shutil.rmtree(bak, ignore_errors=True)
@@ -683,4 +687,5 @@ def apply_release(store, rel, code_dir, launcher_version):
         with open(tmp, "wb") as f:
             f.write(z.read(n))
         os.replace(tmp, os.path.join(code_dir, n))
+    progress(4)
     return f"Đã cập nhật lên bản {rel.get('version')}. Phần mềm sẽ mở lại."
