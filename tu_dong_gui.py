@@ -201,10 +201,7 @@ def build(G, ui):
                 while ctx.pages:
                     time.sleep(1)
             finally:
-                try:
-                    ctx.close()
-                finally:
-                    pw.stop()
+                robot_ucall.close_browser(pw, ctx)
         bg(work, lambda _r: msg.configure(text="Đã đóng trình duyệt robot.", text_color=MUTED))
 
     def robot_now():

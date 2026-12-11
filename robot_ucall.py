@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 ROBOT_VERSION = 1
@@ -69,21 +70,52 @@ def _find(page, key, timeout=8000):
     raise RuntimeError(f"Không thấy '{key}' trên trang {page.url} ({last})")
 
 
+PROFILE_LOCK = threading.Lock()   # một hồ sơ trình duyệt chỉ mở được một lần (robot ngầm hoặc cửa sổ đăng nhập)
+
+
 def open_browser(profile_dir, headless=True):
+    """Mở trình duyệt có sẵn trên máy (Edge, rồi Chrome) với hồ sơ riêng của robot.
+    Không dùng Chromium kèm Playwright (không đóng gói vào exe), trừ khi đặt GHIAM_CHROMIUM."""
     from playwright.sync_api import sync_playwright
-    pw = sync_playwright().start()
-    kw = {"headless": headless, "accept_downloads": True, "locale": "vi-VN"}
-    exe = os.environ.get("GHIAM_CHROMIUM")
-    if exe:
-        kw["executable_path"] = exe
+    if not PROFILE_LOCK.acquire(timeout=1):
+        raise RuntimeError("Robot đang dùng trình duyệt (đang đọc UCall). Chờ robot xong rồi thử lại.")
+    pw = None
     try:
-        ctx = pw.chromium.launch_persistent_context(profile_dir, channel="chrome", **kw)
+        pw = sync_playwright().start()
+        kw = {"headless": headless, "accept_downloads": True, "locale": "vi-VN",
+              "viewport": {"width": 1500, "height": 900}}
+        exe = os.environ.get("GHIAM_CHROMIUM")
+        tries = [{"executable_path": exe}] if exe else [{"channel": "msedge"}, {"channel": "chrome"}]
+        errs = []
+        for t in tries:
+            try:
+                ctx = pw.chromium.launch_persistent_context(profile_dir, **t, **kw)
+                return pw, ctx
+            except Exception as e:
+                errs.append(f"{t.get('channel') or 'GHIAM_CHROMIUM'}: {str(e).splitlines()[0][:200]}")
+        raise RuntimeError("Không mở được Microsoft Edge/Chrome cho robot. " + " | ".join(errs))
     except Exception:
-        try:
-            ctx = pw.chromium.launch_persistent_context(profile_dir, channel="msedge", **kw)
-        except Exception:
-            ctx = pw.chromium.launch_persistent_context(profile_dir, **kw)
-    return pw, ctx
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+        if PROFILE_LOCK.locked():
+            PROFILE_LOCK.release()
+        raise
+
+
+def close_browser(pw, ctx):
+    try:
+        ctx.close()
+    except Exception:
+        pass
+    try:
+        pw.stop()
+    except Exception:
+        pass
+    if PROFILE_LOCK.locked():
+        PROFILE_LOCK.release()
 
 
 def ensure_login(page, log=print):
@@ -109,6 +141,11 @@ def _iso(s):
     return datetime.fromisoformat(str(s).replace("Z", "+00:00").split("+")[0])
 
 
+class RobotNeedsFix(RuntimeError):
+    """Giao diện/dữ liệu UCall khác với robot biết -> nhờ Claude sửa robot. Lỗi khác (mạng, đăng nhập,
+    trình duyệt) thì không sửa code."""
+
+
 def pull_leads(report_url, profile_dir, fail_dir, moc=None, quality="REPLY", log=print, headless=True):
     """Lấy các cuộc mới trên bảng Chi tiết của trang báo cáo chiến dịch (không xuất Excel).
 
@@ -124,16 +161,27 @@ def pull_leads(report_url, profile_dir, fail_dir, moc=None, quality="REPLY", log
             with page.expect_request(lambda q: REPORT_API_MARK in q.url, timeout=60000) as rq:
                 page.goto(report_url, timeout=60000)
             return rq.value
+        def capture_checked():
+            try:
+                return capture()
+            except Exception as e:
+                if "/login" in page.url:
+                    raise
+                if "Timeout" in type(e).__name__ or "Timeout" in str(e):
+                    raise RobotNeedsFix(f"Trang báo cáo không gửi yêu cầu {REPORT_API_MARK} như trước ({page.url})")
+                raise
         try:
-            req = capture()
+            req = capture_checked()
+        except RobotNeedsFix:
+            raise
         except Exception:
             if "/login" not in page.url:
                 raise
             ensure_login(page, log)
-            req = capture()
+            req = capture_checked()
         if "/login" in page.url:
             ensure_login(page, log)
-            req = capture()
+            req = capture_checked()
         headers = {k: v for k, v in req.all_headers().items()
                    if not k.startswith(":") and k.lower() not in ("content-length", "host", "cookie")}
         api = req.url.split("?")[0]
@@ -150,6 +198,8 @@ def pull_leads(report_url, profile_dir, fail_dir, moc=None, quality="REPLY", log
             if not resp.ok:
                 raise RuntimeError(f"UCall trả lỗi {resp.status}: {resp.text()[:200]}")
             data = resp.json()
+            if not isinstance(data, dict) or "results" not in data:
+                raise RobotNeedsFix(f"Dữ liệu bảng UCall đổi dạng: {str(data)[:200]}")
             results = data.get("results") or []
             stop = False
             for r in results:
@@ -172,10 +222,7 @@ def pull_leads(report_url, profile_dir, fail_dir, moc=None, quality="REPLY", log
         save_failure(page, fail_dir)
         raise
     finally:
-        try:
-            ctx.close()
-        finally:
-            pw.stop()
+        close_browser(pw, ctx)
 
 
 def row_to_call(r):

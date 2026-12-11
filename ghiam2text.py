@@ -1843,7 +1843,7 @@ class ReviewBook:
 
 # ----------------------------------------------------------------- Giao diện mới
 # ----------------------------------------------------------------- Chế độ tự động (robot UCall → Sheet CRM)
-APP_VERSION = "12.0"
+APP_VERSION = "12.1"
 AUTO_FILE = os.path.join(SCRIPT_DIR, "_tu_dong.json")       # bật/tắt tự động trên máy này
 ROBOT_PROFILE = os.path.join(APP_DIR, "robot_profile")       # trình duyệt riêng của robot (giữ phiên đăng nhập)
 ROBOT_FAIL_DIR = os.path.join(APP_DIR, "robot_loi")
@@ -2013,7 +2013,7 @@ class AutoHooks:
         quality = "REPLY" if camp.get("only_reply", True) else ""
         try:
             rows, newest = robot_ucall.pull_leads(url, ROBOT_PROFILE, ROBOT_FAIL_DIR, moc, quality, self.log_fn)
-        except Exception as e:
+        except robot_ucall.RobotNeedsFix as e:
             rows, newest = self.robot_self_fix(url, moc, quality, e)
         calls = []
         for r in rows:
