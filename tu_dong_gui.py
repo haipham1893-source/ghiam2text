@@ -192,17 +192,23 @@ def build(G, ui):
 
     def open_robot_browser():
         import robot_ucall
-        msg.configure(text="Đang mở trình duyệt của robot. Sếp đăng nhập UCall nếu cần, xong thì đóng cửa sổ đó.",
+        msg.configure(text="Đang mở trình duyệt của robot. Sếp đăng nhập UCall, đăng nhập xong cửa sổ tự đóng.",
                       text_color=MUTED)
 
         def work():
             pw, ctx = robot_ucall.open_for_manual_login(G.ROBOT_PROFILE)
             try:
-                while ctx.pages:
-                    time.sleep(1)
+                return robot_ucall.wait_logged_in(ctx)
             finally:
                 robot_ucall.close_browser(pw, ctx)
-        bg(work, lambda _r: msg.configure(text="Đã đóng trình duyệt robot.", text_color=MUTED))
+
+        def done(r):
+            if r == "ok":
+                msg.configure(text="✓ Robot đã đăng nhập UCall, cửa sổ đã tự đóng. Robot dùng được rồi.",
+                              text_color="#16A34A")
+            else:
+                msg.configure(text="Đã đóng trình duyệt robot (chưa thấy đăng nhập xong).", text_color=MUTED)
+        bg(work, done)
 
     def robot_now():
         def work():

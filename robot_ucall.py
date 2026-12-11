@@ -82,7 +82,7 @@ def open_browser(profile_dir, headless=True):
     pw = None
     try:
         pw = sync_playwright().start()
-        kw = {"headless": headless, "accept_downloads": True, "locale": "vi-VN",
+        kw = {"headless": headless, "accept_downloads": True, "locale": "vi-VN", "chromium_sandbox": True,
               "viewport": {"width": 1500, "height": 900}}
         exe = os.environ.get("GHIAM_CHROMIUM")
         tries = [{"executable_path": exe}] if exe else [{"channel": "msedge"}, {"channel": "chrome"}]
@@ -265,6 +265,30 @@ def save_failure(page, out_dir):
             f.write(page.url)
     except Exception:
         pass
+
+
+def wait_logged_in(ctx, timeout=900):
+    """Chờ sếp đăng nhập trong cửa sổ robot. Thấy đã vào dashboard (rời trang /login) và ở yên
+    3 giây thì trả "ok" để tự đóng; sếp tự đóng cửa sổ thì trả "closed"; quá giờ trả "timeout"."""
+    t0 = time.time()
+    ok_since = None
+    while time.time() - t0 < timeout:
+        pages = [p for p in ctx.pages if not p.is_closed()]
+        if not pages:
+            return "closed"
+        page = pages[0]
+        try:
+            page.wait_for_timeout(1000)
+            url = page.url
+        except Exception:
+            return "closed"
+        if "app.ucall.vn/dashboard" in url and "/login" not in url:
+            ok_since = ok_since or time.time()
+            if time.time() - ok_since >= 3:
+                return "ok"
+        else:
+            ok_since = None
+    return "timeout"
 
 
 def open_for_manual_login(profile_dir):
