@@ -1,0 +1,167 @@
+# -*- coding: utf-8 -*-
+"""Thử chế độ tự động với kho giả (giống luật version của workflow n8n). Chạy: python -m pytest tests"""
+import json
+import os
+import sys
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import tu_dong as T
+
+
+class FakeN8n:
+    """Giả workflow "GhiAm2Text - Tự động": call_put/kv_put chỉ thắng khi version khớp."""
+
+    def __init__(self):
+        self.calls, self.kv, self.sheet = {}, {}, {}
+        self.mu = threading.Lock()
+        self.fail_crm = False
+
+    def __call__(self, action, body):
+        with self.mu:
+            now = T.now_iso()
+            if action == "calls_list":
+                since = body.get("since") or "9999"
+                return {"ok": True, "now": now, "calls": [dict(r) for r in self.calls.values()
+                                                           if r["status"] != T.S_DONE or r["updated_at"] > since]}
+            if action == "call_put":
+                row, exp = body["row"], int(body["expect_version"])
+                cur = self.calls.get(row["call_id"])
+                if (exp == 0 and cur) or (exp and (not cur or cur["version"] != exp)):
+                    return {"ok": True, "won": False}
+                self.calls[row["call_id"]] = dict(row, version=exp + 1, updated_at=now)
+                return {"ok": True, "won": True, "version": exp + 1}
+            if action == "kv_list":
+                return {"ok": True, "items": [dict(key=k, value=v, version=n) for k, (v, n) in self.kv.items()]}
+            if action == "kv_put":
+                k, exp = body["k"], int(body["expect_version"])
+                cur = self.kv.get(k)
+                if (exp == 0 and cur) or (exp and (not cur or cur[1] != exp)):
+                    return {"ok": True, "won": False}
+                self.kv[k] = (body["value"], exp + 1)
+                return {"ok": True, "won": True, "version": exp + 1}
+            if action == "crm_write":
+                if self.fail_crm:
+                    raise RuntimeError("Google lỗi")
+                for r in body["rows"]:
+                    self.sheet[r["SoDienThoai"]] = r
+                return {"ok": True, "written": len(body["rows"])}
+        raise RuntimeError(action)
+
+
+CAMP = {"c1": {"name": "Voucher", "enabled": True, "sheet_id": "S", "tab": "Leads",
+               "campaign_code": "VCV", "campaign_label": "Voucher_Vinhomes"}}
+
+
+def make_calls(n):
+    return [{"call_id": f"id{i}", "phone": f"8490000000{i}", "name": f"Khách {i}", "called_at": f"2026-12-11 0{i}",
+             "duration": 20, "full_url": "u", "steps": [{"name": "Trả lời 1", "url": f"a{i}"},
+                                                         {"name": "Nhu cầu", "url": f"b{i}"}]} for i in range(n)]
+
+
+def hooks(heard_log, flag_phone=None):
+    def hear(call, camp):
+        heard_log.append(call["call_id"])
+        flag = "nghi bịa câu" if call["data"]["phone"] == flag_phone else None
+        return {"heard": {s["name"]: {"text": "giá bao nhiêu", "flag": flag} for s in call["data"]["steps"]}}
+
+    def score(calls, camp):
+        return {c["call_id"]: {"score": 2, "reason": "hỏi giá", "guess": {"Trả lời 1": "giá bao nhiêu em"}}
+                for c in calls}
+    return {"hear": hear, "score": score, "robot": lambda camp: make_calls(5), "log": lambda m: None}
+
+
+def setup_store():
+    fake = FakeN8n()
+    fake.kv["campaigns"] = (json.dumps(CAMP), 1)
+    return fake
+
+
+def drain(engines, limit=200):
+    for _ in range(limit):
+        did = False
+        for e in engines:
+            e.refresh()
+            did = e.step() or did
+        if not did:
+            return
+
+
+def test_two_machines_no_duplicate_work():
+    fake = setup_store()
+    log = []
+    a = T.Engine(T.Store(fake), "A", hooks(log))
+    b = T.Engine(T.Store(fake), "B", hooks(log))
+    drain([a, b])
+    assert sorted(log) == sorted(f"id{i}" for i in range(5))        # mỗi cuộc nghe đúng 1 lần
+    assert all(r["status"] == T.S_DONE for r in fake.calls.values())
+    assert len(fake.sheet) == 5
+    row = fake.sheet["84900000000"]
+    assert row["ChatLuongKhach"] == "2" and row["CampaignID"] == "VCV"
+    assert row["Ten"].startswith("Trả lời 1: giá bao nhiêu em")      # dùng câu Claude đoán
+    # chạy lại robot: không sinh cuộc trùng
+    fake.kv["robot"] = (json.dumps({"at": 0}), fake.kv["robot"][1])
+    drain([a, b])
+    assert len(fake.calls) == 5 and len(log) == 5
+
+
+def test_hold_for_review_then_fix_pushes():
+    fake = setup_store()
+    log = []
+    a = T.Engine(T.Store(fake), "A", hooks(log, flag_phone="84900000001"))
+    drain([a])
+    held = fake.calls["id1"]
+    assert held["status"] == T.S_REVIEW and "84900000001" not in fake.sheet
+    assert len(fake.sheet) == 4
+    a.refresh()
+    assert a.save_review("id1", {"Trả lời 1": "để anh xem đã"})
+    drain([a])
+    assert fake.calls["id1"]["status"] == T.S_DONE
+    assert "để anh xem đã" in fake.sheet["84900000001"]["Ten"]
+
+
+def test_stale_lock_taken_over():
+    fake = setup_store()
+    log = []
+    clock = [1_000_000.0]
+    a = T.Engine(T.Store(fake), "A", hooks(log), clock=lambda: clock[0])
+    a.refresh()
+    a.run_robot()
+    # máy A nhận nghe rồi "chết"
+    a.refresh()
+    r = a.cache["id0"]
+    assert a._save(r, T.S_HEARING, lock=True)
+    fake.calls["id0"]["lock_at"] = T.now_iso(clock[0] - T.LOCK_STALE - 5)
+    b = T.Engine(T.Store(fake), "B", hooks(log))
+    drain([b])
+    assert fake.calls["id0"]["status"] == T.S_DONE
+
+
+def test_crm_error_retries_later():
+    fake = setup_store()
+    fake.fail_crm = True
+    a = T.Engine(T.Store(fake), "A", hooks([]))
+    drain([a])
+    assert all(r["status"] == T.S_ERR_PUSH for r in fake.calls.values())
+    fake.fail_crm = False
+    for r in fake.calls.values():
+        d = json.loads(r["data"]); d["retry_at"] = 0; r["data"] = json.dumps(d)
+    drain([a])
+    assert all(r["status"] == T.S_DONE for r in fake.calls.values())
+
+
+def test_parse_score_output_and_excel():
+    out = T.parse_score_output('xx {"ket_qua":[{"ma":"id1","doan":{"A":"có [sếp đã sửa]"},"diem":3,'
+                               '"ly_do":"muốn mua","chac":false}]}')
+    assert out["id1"]["score"] == 3 and out["id1"]["unsure"] and out["id1"]["guess"]["A"] == "có"
+    p = "/tmp/xl/a.xlsx"
+    if os.path.exists(p):
+        calls = T.parse_ucall_excel(p, "c1")
+        assert calls and calls[0]["phone"] == "84904734688"
+        assert calls[0]["steps"][0]["name"] == "Trả lời 1" and calls[0]["steps"][0]["url"].startswith("https://")
+        assert len({c["call_id"] for c in calls}) == len(calls)
+
+
+def test_norm_phone():
+    assert T.norm_phone("+84 904 734 688") == "84904734688"
+    assert T.norm_phone("0904734688") == "84904734688"

@@ -1842,6 +1842,247 @@ class ReviewBook:
 
 
 # ----------------------------------------------------------------- Giao diện mới
+# ----------------------------------------------------------------- Chế độ tự động (robot UCall → Sheet CRM)
+APP_VERSION = "12.0"
+AUTO_FILE = os.path.join(SCRIPT_DIR, "_tu_dong.json")       # bật/tắt tự động trên máy này
+ROBOT_PROFILE = os.path.join(APP_DIR, "robot_profile")       # trình duyệt riêng của robot (giữ phiên đăng nhập)
+ROBOT_FAIL_DIR = os.path.join(APP_DIR, "robot_loi")
+
+
+def code_dir():
+    """Nơi chứa mã phần mềm được cập nhật (APP\\app khi chạy bằng vỏ GhiAm2Text.exe)."""
+    d = os.path.join(APP_DIR, "app")
+    return d if os.environ.get("GHIAM_LAUNCHER") else os.path.dirname(os.path.abspath(__file__))
+
+
+def launcher_version():
+    try:
+        return int(os.environ.get("GHIAM_LAUNCHER") or 0)
+    except Exception:
+        return 0
+
+
+def read_auto():
+    d = _load_json(AUTO_FILE)
+    return {"enabled": bool(d.get("enabled", False)), "startup": bool(d.get("startup", True))}
+
+
+def write_auto(**kw):
+    import json
+    d = read_auto()
+    d.update(kw)
+    os.makedirs(SCRIPT_DIR, exist_ok=True)
+    with open(AUTO_FILE, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    return d
+
+
+def auto_store():
+    import tu_dong
+    cfg = read_sync()
+    if not cfg:
+        raise RuntimeError("Máy này chưa ghép máy (nút 🔗 Ghép máy ở trang Chuyển đổi).")
+    return tu_dong.Store(tu_dong.Store.http(tu_dong.Store.auto_url(cfg["url"]), cfg["key"]))
+
+
+def sheet_id_from(link):
+    m = re.search(r"/spreadsheets/d/([A-Za-z0-9_-]{20,})", link or "")
+    return m.group(1) if m else (link or "").strip()
+
+
+def set_startup(on):
+    """Tự mở phần mềm (ẩn dưới khay) khi Windows khởi động: shortcut trong thư mục Startup."""
+    if os.name != "nt":
+        return
+    import subprocess
+    startup = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")
+    lnk = os.path.join(startup, "GhiAm2Text.lnk")
+    if not on:
+        if os.path.exists(lnk):
+            os.remove(lnk)
+        return
+    exe = sys.executable if getattr(sys, "frozen", False) else sys.executable.replace("python.exe", "pythonw.exe")
+    args = "--an" if getattr(sys, "frozen", False) else f'"{os.path.abspath(__file__)}" --an'
+    ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');$s.TargetPath='{exe}';"
+          f"$s.Arguments='{args}';$s.WorkingDirectory='{APP_DIR}';$s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, creationflags=0x08000000)
+
+
+def sync_learn(store, log=lambda m: None):
+    """Gộp dữ liệu học (du_lieu_hoc.tsv) và bảng sửa từ (sua_tu.txt) của 2 máy qua n8n."""
+    kv = store.kv()
+    val, ver = kv.get("learn") or ({}, 0)
+    val = val if isinstance(val, dict) else {}
+    remote_pairs = [tuple(x) for x in val.get("pairs", []) if isinstance(x, list) and len(x) == 3]
+    remote_fix = [x for x in val.get("fixes", []) if isinstance(x, str)]
+    local_pairs = read_learned()
+    ensure_text_file(FIX_FILE, DEFAULT_FIX)
+    with open(FIX_FILE, encoding="utf-8-sig") as f:
+        local_fix = [l.rstrip("\n") for l in f if "=>" in l.split("#", 1)[0]]
+    pairs = list(dict.fromkeys(remote_pairs + [tuple(p) for p in local_pairs]))[-2000:]
+    fixes = list(dict.fromkeys(remote_fix + local_fix))
+    new_pairs = [p for p in pairs if p not in set(local_pairs)]
+    new_fix = [x for x in fixes if x not in set(local_fix)]
+    if new_pairs:
+        with open(LEARN_FILE, "a", encoding="utf-8") as f:
+            for p in new_pairs:
+                f.write("\t".join(p) + "\n")
+    if new_fix:
+        with open(FIX_FILE, "a", encoding="utf-8") as f:
+            for x in new_fix:
+                f.write(x + "\n")
+    if len(pairs) != len(remote_pairs) or len(fixes) != len(remote_fix):
+        store.kv_put("learn", {"pairs": [list(p) for p in pairs], "fixes": fixes}, ver)
+    if new_pairs or new_fix:
+        log(f"Nhận thêm dữ liệu học từ máy kia: {len(new_pairs)} câu sửa, {len(new_fix)} lỗi chữ.")
+
+
+def campaign_script(camp):
+    """Ghi kịch bản của chiến dịch (đồng bộ từ n8n) ra file để dùng như kịch bản thường."""
+    name = (camp.get("script") or "").strip()
+    text = camp.get("script_text") or ""
+    if name and text:
+        p = script_path(name)
+        old = open(p, encoding="utf-8-sig").read() if os.path.exists(p) else None
+        if old != text:
+            os.makedirs(SCRIPT_DIR, exist_ok=True)
+            with open(p, "w", encoding="utf-8-sig") as f:
+                f.write(text)
+    return name if name and os.path.exists(script_path(name)) else None
+
+
+class AutoHooks:
+    """Các việc thật (nghe, chấm, robot) cho tu_dong.Engine."""
+
+    def __init__(self, log, state=None, claude_error=None, mode=DEFAULT_MODE):
+        self.log_fn, self.mode = log, mode
+        self.model = None
+        self.d = {"hear": self.hear, "score": self.score, "robot": self.robot, "log": log}
+        if state:
+            self.d["state"] = state
+        if claude_error:
+            self.d["claude_error"] = claude_error
+
+    def get_model(self):
+        if self.model is None:
+            self.model = load_model(self.mode, self.log_fn)
+        return self.model
+
+    def hear(self, call, camp):
+        d = call["data"]
+        min_sec = int(camp.get("min_call_sec") or 0)
+        if min_sec and float(d.get("duration") or 0) < min_sec:
+            return {"filtered": f"cuộc gọi dưới {min_sec} giây"}
+        steps = d.get("steps") or []
+        min_ans = int(camp.get("min_answers") or 0)
+        if min_ans and len(steps) < min_ans:
+            return {"filtered": f"khách chỉ trả lời {len(steps)} câu"}
+        name = campaign_script(camp)
+        keywords, script_steps = read_script(script_path(name)) if name else ("", {})
+        learned = read_learned()
+        prompts = build_prompts([s["name"] for s in steps], keywords, script_steps, learned)
+        fixes = read_fixes()
+        model = self.get_model()
+        tmp = tempfile.mkdtemp(prefix="ghiam_auto_")
+        heard = {}
+        try:
+            for s in steps:
+                p = os.path.join(tmp, "doan.wav")
+                download(s["url"], p)
+                text, reason = transcribe_segment(model, p, prompts.get(s["name"]))
+                heard[s["name"]] = {"text": apply_fixes(text, fixes), "flag": reason}
+                os.remove(p)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return {"heard": heard}
+
+    def score(self, calls, camp):
+        import tu_dong
+        name = campaign_script(camp)
+        qs = {k: v[0] for k, v in read_script(script_path(name))[1].items()} if name else {}
+        system = tu_dong.build_score_system(dict(camp, questions=qs), learned_pairs())
+        out = ask_claude(system, tu_dong.build_score_input(calls), camp.get("model") or "sonnet")
+        return tu_dong.parse_score_output(out)
+
+    def robot(self, camp):
+        import tu_dong
+        import robot_ucall
+        url = (camp.get("report_url") or "").strip()
+        if not url:
+            raise RuntimeError("chiến dịch chưa có link trang báo cáo UCall")
+        out = tempfile.mkdtemp(prefix="ghiam_robot_")
+        try:
+            try:
+                path = robot_ucall.export_report(url, ROBOT_PROFILE, out, self.log_fn)
+            except Exception as e:
+                path = self.robot_self_fix(url, out, e)
+            return tu_dong.parse_ucall_excel(path, camp.get("id") or "")
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+    def robot_self_fix(self, url, out, err):
+        """Robot lỗi: nhờ Claude sửa robot_ucall.py, chạy thử; được thì giữ, không thì khôi phục."""
+        import importlib
+        import robot_ucall
+        os.makedirs(ROBOT_FAIL_DIR, exist_ok=True)
+        for n in ("loi.png", "loi.html", "loi_url.txt"):
+            if os.path.exists(os.path.join(out, n)):
+                shutil.copy2(os.path.join(out, n), os.path.join(ROBOT_FAIL_DIR, n))
+        if "Chưa lưu tài khoản" in str(err):
+            raise err
+        self.log_fn(f"Robot UCall lỗi ({err}). Đang nhờ Claude sửa robot...")
+        fixed, summary = robot_ucall.tu_sua_bang_claude(APP_DIR, out, err, find_claude, _claude_cmd, self.log_fn)
+        target = os.path.join(code_dir(), "robot_ucall.py")
+        bak = target + ".truoc_khi_sua"
+        if os.path.exists(target):
+            shutil.copy2(target, bak)
+        shutil.copy2(fixed, target)
+        importlib.reload(robot_ucall)
+        try:
+            path = robot_ucall.export_report(url, ROBOT_PROFILE, out, self.log_fn)
+        except Exception as e2:
+            if os.path.exists(bak):
+                shutil.copy2(bak, target)
+                importlib.reload(robot_ucall)
+            raise RuntimeError(f"Claude sửa robot chưa được, đã quay lại bản cũ. Lỗi: {e2}")
+        self.log_fn(f"✓ Claude đã sửa robot UCall: {summary}")
+        return path
+
+
+def start_auto_engine(log, state=None, claude_error=None):
+    """Chạy chế độ tự động ở luồng nền. Trả về Engine (có .stop để dừng)."""
+    import tu_dong
+    store = auto_store()
+    hooks = AutoHooks(log, state, claude_error)
+    eng = tu_dong.Engine(store, machine_name(), hooks.d)
+    eng.hooks_obj = hooks
+
+    def run():
+        last_learn = 0
+        orig_refresh = eng.refresh
+
+        def refresh(full=False):
+            nonlocal last_learn
+            rows = orig_refresh(full)
+            if time.time() - last_learn > 300:
+                last_learn = time.time()
+                try:
+                    sync_learn(store, log)
+                except Exception as e:
+                    log(f"Đồng bộ dữ liệu học lỗi: {e}")
+            return rows
+        eng.refresh = refresh
+        keep_awake(True)
+        try:
+            eng.loop()
+        finally:
+            keep_awake(False)
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    eng.thread = th
+    return eng
+
+
 def gui():
     try:
         import customtkinter as ctk
@@ -1972,7 +2213,7 @@ def gui():
         if name == "eval" and "load_eval" in gui_fn:
             gui_fn["load_eval"](script_var.get() or None)
 
-    for key, label in (("run", "▶   Chuyển đổi"), ("review", "🎧   Nghe lại"),
+    for key, label in (("auto", "🤖   Tự động"), ("run", "▶   Chuyển đổi"), ("review", "🎧   Nghe lại"),
                        ("script", "📝   Kịch bản"), ("eval", "⭐   Đánh giá KH"), ("fix", "🔤   Sửa từ")):
         b = ctk.CTkButton(side, text=label, anchor="w", font=F(14), height=42, corner_radius=10,
                           fg_color="transparent", hover_color="#1E293B", text_color="white",
@@ -4204,6 +4445,11 @@ def gui():
                     ev_msg.configure(text=msg_, text_color="#16A34A" if ok_ else "#DC2626")
                     log(("Đăng nhập Claude xong: " if ok_ else "Claude chưa dùng được: ") + msg_)
                     (messagebox.showinfo if ok_ else messagebox.showwarning)("Ghi Âm → Text", msg_)
+                elif kind == "ui":
+                    try:
+                        val()
+                    except Exception as e_:
+                        log(f"Lỗi giao diện tự động: {e_}")
                 elif kind == "evmsg":
                     ok_, msg_ = val
                     ev_msg.configure(text=msg_, text_color="#16A34A" if ok_ else "#DC2626")
@@ -4385,6 +4631,11 @@ def gui():
                                        "kết quả đang mở trong Excel). Vẫn tắt và bỏ các câu đó?"):
                 st.pop("quit_wait_t0", None)
                 return
+        try:
+            if st.get("auto"):
+                st["auto"]["stop"]()
+        except Exception:
+            pass
         icon, st["tray"] = st.get("tray"), None
         if icon is not None:
             try:
@@ -4452,7 +4703,18 @@ def gui():
         win.after(50, win.lift)
 
     root.protocol("WM_DELETE_WINDOW", on_close)
-    show("run")
+    try:
+        import tu_dong_gui
+        st["auto"] = tu_dong_gui.build(sys.modules[__name__], {
+            "ctk": ctk, "tk": tk, "ttk": ttk, "messagebox": messagebox, "root": root, "page": pages["auto"],
+            "side": side, "F": F, "card": card, "title": title, "q": q, "ACCENT": ACCENT, "ACCENT2": ACCENT2,
+            "MUTED": MUTED, "log": lambda m: q.put(("log", m))})
+    except Exception as e_:
+        ctk.CTkLabel(pages["auto"], text=f"Chưa mở được trang Tự động: {e_}", font=F(13),
+                     text_color="#DC2626").pack(padx=28, pady=28, anchor="w")
+    show("auto" if read_auto()["enabled"] else "run")
+    if "--an" in sys.argv:
+        root.after(800, hide_to_tray)
     poll()
     root.mainloop()
 
@@ -4597,6 +4859,7 @@ def main():
     ap = argparse.ArgumentParser(description="Chuyển ghi âm trong Excel UCall thành text")
     ap.add_argument("excel", nargs="?", help="đường dẫn file .xlsx (bỏ trống để mở giao diện)")
     ap.add_argument("--che-do", choices=list(MODELS), default=DEFAULT_MODE)
+    ap.add_argument("--an", action="store_true", help="mở ẩn dưới khay (khi tự mở cùng Windows)")
     a = ap.parse_args()
     if not a.excel:
         gui()

@@ -1,0 +1,671 @@
+# -*- coding: utf-8 -*-
+"""
+Chế độ tự động của GhiAm2Text (đặc tả: docs/TECH-SPEC.md).
+
+Luồng một cuộc gọi:
+  robot UCall xuất Excel -> "Mới" -> máy nhận nghe (Whisper) -> "Đã nghe"
+  -> máy nhận chấm (Claude, theo lô) -> "Chờ đẩy" hoặc "Chờ nghe" (sếp nghe lại)
+  -> ghi Google Sheet CRM -> "Đã đẩy".
+
+n8n chỉ là kho dữ liệu (workflow "GhiAm2Text - Tự động"). Mọi ghi đều kèm số version cũ:
+máy nào ghi sau mà version đã đổi thì thua, nhờ vậy 2 máy không làm trùng một cuộc.
+Module này không phụ thuộc giao diện; ghiam2text.py gắn các hàm nghe/chấm vào qua setup().
+"""
+import datetime
+import hashlib
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+AUTO_PATH = "ghiam2text-auto-68877050cde3"
+
+# Trạng thái một cuộc
+S_NEW = "Mới"
+S_HEARING = "Đang nghe"
+S_HEARD = "Đã nghe"
+S_SCORING = "Đang chấm"
+S_PUSH = "Chờ đẩy"
+S_REVIEW = "Chờ nghe"
+S_DONE = "Đã đẩy"
+S_ERR_DL = "Lỗi tải"
+S_ERR_CL = "Lỗi Claude"
+S_ERR_PUSH = "Lỗi đẩy"
+ALL_STATES = [S_NEW, S_HEARING, S_HEARD, S_SCORING, S_PUSH, S_REVIEW, S_DONE, S_ERR_DL, S_ERR_CL, S_ERR_PUSH]
+
+LOCK_STALE = 20 * 60          # khóa quá 20 phút coi như máy kia đã tắt
+ROBOT_EVERY = 30 * 60         # robot xuất Excel mỗi 30 phút
+EVAL_BATCH = 20               # Claude chấm tối đa 20 cuộc / lượt
+EVAL_WAIT = 10 * 60           # hoặc khi cuộc đã nghe chờ quá 10 phút
+MAX_TRIES = 5                 # lỗi tải / Claude / đẩy: thử lại tối đa 5 lần
+RETRY_BASE = 5 * 60           # giãn cách thử lại: 5, 10, 20, 40, 80 phút
+HOLD_FLAGS = ("nghi bịa câu", "độ tin cậy thấp")   # đoạn có cờ này thì giữ lại cho sếp nghe
+
+SCORE_SCALE = [
+    (0, "Bỏ đi: không quan tâm, không trả lời, từ chối, nhầm số"),
+    (1, "Quan tâm hời hợt: kết bạn Zalo, hẹn gọi lại sau"),
+    (2, "Có quan tâm: hỏi giá cả, hỏi vị trí"),
+    (3, "Quan tâm và có nhu cầu mua"),
+]
+DEFAULT_CRM_COLS = {"phone": "SoDienThoai", "answers": "Ten", "score": "ChatLuongKhach",
+                    "campaign_code": "CampaignID", "campaign_name": "TenChienDich"}
+
+
+def now_iso(t=None):
+    return datetime.datetime.fromtimestamp(t if t is not None else time.time(),
+                                           datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def parse_iso(s):
+    try:
+        return datetime.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except Exception:
+        return 0.0
+
+
+def norm_phone(p):
+    """Về dạng 84xxxxxxxxx như cột SoDienThoai của Sheet CRM."""
+    d = re.sub(r"\D", "", str(p or ""))
+    if d.startswith("0"):
+        d = "84" + d[1:]
+    return d
+
+
+def make_call_id(campaign_id, phone, called_at):
+    raw = f"{campaign_id}|{norm_phone(phone)}|{str(called_at).strip()}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+# ----------------------------------------------------------------- Kho dữ liệu trên n8n
+class Store:
+    """Gọi webhook "GhiAm2Text - Tự động". transport(action, body) -> dict (để thay bằng bản giả khi thử)."""
+
+    def __init__(self, transport):
+        self.t = transport
+
+    @staticmethod
+    def http(url, key, timeout=120):
+        def transport(action, body):
+            data = json.dumps(dict(body, key=key, action=action), ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"Content-Type": "application/json", "User-Agent": "GhiAm2Text"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    res = json.loads(r.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as e:
+                if e.code == 403:
+                    raise RuntimeError("sai mã ghép máy")
+                raise RuntimeError(f"n8n trả lỗi {e.code}")
+            if isinstance(res, list):
+                res = res[0] if res else {}
+            if not res.get("ok"):
+                raise RuntimeError(res.get("error") or "n8n không trả kết quả")
+            return res
+        return transport
+
+    @staticmethod
+    def auto_url(sync_url):
+        """Từ link webhook đồng bộ job suy ra link webhook tự động (cùng máy chủ n8n)."""
+        base = sync_url.split("/webhook/")[0].split("/webhook-test/")[0]
+        return f"{base}/webhook/{AUTO_PATH}"
+
+    def calls(self, since=None):
+        res = self.t("calls_list", {"since": since or "9999"})
+        out = []
+        for r in res.get("calls", []):
+            try:
+                r["data"] = json.loads(r.get("data") or "{}")
+            except Exception:
+                r["data"] = {}
+            r["version"] = int(r.get("version") or 0)
+            out.append(r)
+        return out, res.get("now") or now_iso()
+
+    def put(self, row, expect):
+        body = {k: row.get(k, "") for k in ("call_id", "campaign_id", "status", "lock_by", "lock_at")}
+        body["data"] = json.dumps(row.get("data") or {}, ensure_ascii=False)
+        res = self.t("call_put", {"row": body, "expect_version": int(expect)})
+        return bool(res.get("won")), int(res.get("version") or 0)
+
+    def kv(self):
+        res = self.t("kv_list", {})
+        out = {}
+        for it in res.get("items", []):
+            try:
+                v = json.loads(it.get("value") or "null")
+            except Exception:
+                v = it.get("value")
+            out[it["key"]] = (v, int(it.get("version") or 0))
+        return out
+
+    def kv_put(self, k, value, expect):
+        res = self.t("kv_put", {"k": k, "value": json.dumps(value, ensure_ascii=False), "expect_version": int(expect)})
+        return bool(res.get("won")), int(res.get("version") or 0)
+
+    def crm(self, sheet_id, tab, rows):
+        return int(self.t("crm_write", {"sheet_id": sheet_id, "tab": tab or "Leads", "rows": rows}).get("written", 0))
+
+    def file(self, drive_id):
+        import base64
+        return base64.b64decode(self.t("file_pull", {"drive_id": drive_id}).get("data_b64") or "")
+
+    def cleanup(self, days=30):
+        return self.t("calls_cleanup", {"before": now_iso(time.time() - days * 86400)}).get("deleted", 0)
+
+
+# ----------------------------------------------------------------- Đọc file Excel UCall
+def parse_ucall_excel(path, campaign_id, sheet_name="Tất cả khách hàng"):
+    """Đọc báo cáo UCall xuất Excel -> danh sách cuộc (dict) có link từng đoạn lời khách."""
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=False)
+    ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.worksheets[0]
+    heads = {}
+    for c in ws[1]:
+        if isinstance(c.value, str) and c.value.strip():
+            heads[c.value.strip()] = c.column
+
+    def col(*names, prefix=None):
+        for n in names:
+            if n in heads:
+                return heads[n]
+        if prefix:
+            for h, c in heads.items():
+                if h.lower().startswith(prefix):
+                    return c
+        return None
+
+    c_name = col("Tên khách hàng", "name", prefix="tên khách")
+    c_phone = col("Số khách hàng", "Số điện thoại", prefix="số khách")
+    c_dur = col("Thời lượng gọi", prefix="thời lượng")
+    c_full = col("Ghi âm đầy đủ")
+    c_time = col("Thời điểm gọi", prefix="thời điểm")
+    steps = [(c, h[len("Nhận diện "):].strip()) for h, c in heads.items()
+             if h.startswith("Nhận diện ") and h.strip() != "Nhận diện đầy đủ"]
+    steps.sort()
+    if not c_phone or not steps:
+        wb.close()
+        raise ValueError("File Excel không giống báo cáo UCall (thiếu cột số khách hoặc các cột 'Nhận diện ...').")
+    url_re = re.compile(r'https?://[^"\'\s,)]+')
+
+    def url_of(cell):
+        v = cell.value
+        if cell.hyperlink is not None and cell.hyperlink.target:
+            return cell.hyperlink.target
+        m = url_re.search(str(v or ""))
+        return m.group(0) if m else ""
+
+    out = []
+    for r in range(2, ws.max_row + 1):
+        phone = norm_phone(ws.cell(r, c_phone).value)
+        if not phone:
+            continue
+        called_at = str(ws.cell(r, c_time).value or "").strip() if c_time else ""
+        segs = [{"name": name, "url": u} for c, name in steps for u in [url_of(ws.cell(r, c))] if u]
+        full = url_of(ws.cell(r, c_full)) if c_full else ""
+        if not segs and not full:
+            continue                      # khách không nghe máy: không có gì để nghe
+        try:
+            dur = float(ws.cell(r, c_dur).value or 0) if c_dur else 0.0
+        except Exception:
+            dur = 0.0
+        name = str(ws.cell(r, c_name).value or "").strip() if c_name else ""
+        if name == "-":
+            name = ""
+        out.append({"call_id": make_call_id(campaign_id, phone, called_at), "phone": phone,
+                    "name": name.title() if (name.islower() or name.isupper()) else name,
+                    "called_at": called_at, "duration": dur, "full_url": full, "steps": segs})
+    wb.close()
+    return out
+
+
+# ----------------------------------------------------------------- Máy chạy tự động
+class Engine:
+    """Một máy. step() làm đúng một việc nhỏ (nếu có) rồi trả về True; không có việc thì False.
+
+    hooks (do ghiam2text.py gắn):
+      hear(call, campaign) -> {"heard": {bước: {"text", "flag"}}} hoặc {"filtered": "lý do"}
+      score(calls, campaign) -> {call_id: {"score": 0..3, "reason", "guess": {bước: câu}, "unsure": bool}}
+      robot(campaign) -> list cuộc (dạng parse_ucall_excel)
+      log(msg)
+    """
+
+    def __init__(self, store, machine, hooks, clock=time.time):
+        self.store = store
+        self.me = machine
+        self.h = hooks
+        self.clock = clock
+        self.cache = {}
+        self.since = None
+        self.kv = {}
+        self.stop = threading.Event()
+        self.state = "Chưa chạy"
+        self.lock = threading.RLock()
+
+    # ---- tiện ích
+    def log(self, m):
+        try:
+            self.h.get("log", print)(m)
+        except Exception:
+            pass
+
+    def set_state(self, s):
+        self.state = s
+        cb = self.h.get("state")
+        if cb:
+            try:
+                cb(s)
+            except Exception:
+                pass
+
+    def campaigns(self):
+        v = (self.kv.get("campaigns") or ({}, 0))[0] or {}
+        return {k: c for k, c in v.items() if isinstance(c, dict)}
+
+    def active_campaigns(self):
+        return {k: c for k, c in self.campaigns().items() if c.get("enabled", True)}
+
+    def refresh(self, full=False):
+        rows, now = self.store.calls(None if full else self.since)
+        with self.lock:
+            if full:
+                self.cache = {}
+            for r in rows:
+                self.cache[r["call_id"]] = r
+            for k in [k for k, r in self.cache.items() if r["status"] == S_DONE
+                      and self.clock() - parse_iso(r.get("updated_at", "")) > 86400]:
+                del self.cache[k]
+        self.since = now
+        self.kv = self.store.kv()
+        return rows
+
+    def counts(self, campaign_id=None):
+        out = {s: 0 for s in ALL_STATES}
+        with self.lock:
+            for r in self.cache.values():
+                if campaign_id and r["campaign_id"] != campaign_id:
+                    continue
+                out[r["status"]] = out.get(r["status"], 0) + 1
+        return out
+
+    def _stale(self, r):
+        return self.clock() - parse_iso(r.get("lock_at") or r.get("updated_at") or "") > LOCK_STALE
+
+    def _due(self, r):
+        return self.clock() >= float(r["data"].get("retry_at") or 0)
+
+    def _save(self, r, status, lock=False, **data):
+        """Ghi cuộc lên n8n kèm version cũ. Thắng thì cập nhật bộ nhớ đệm, trả True."""
+        new = {"call_id": r["call_id"], "campaign_id": r["campaign_id"], "status": status,
+               "lock_by": self.me if lock else "", "lock_at": now_iso(self.clock()) if lock else "",
+               "data": dict(r["data"], **data)}
+        won, ver = self.store.put(new, r["version"])
+        if won:
+            new["version"] = ver
+            new["updated_at"] = now_iso(self.clock())
+            with self.lock:
+                self.cache[r["call_id"]] = new
+            return new
+        return None
+
+    def _fail(self, r, status, err):
+        tries = int(r["data"].get("tries") or 0) + 1
+        wait = RETRY_BASE * (2 ** (tries - 1))
+        self._save(r, status, tries=tries, error=str(err)[:300],
+                   retry_at=self.clock() + wait if tries < MAX_TRIES else 1e18)
+        if tries >= MAX_TRIES:
+            self.log(f"⚠ Cuộc {r['data'].get('phone')} lỗi {tries} lần, dừng thử: {err}")
+
+    # ---- robot
+    def robot_due(self):
+        v, _ = self.kv.get("robot") or ({}, 0)
+        v = v or {}
+        last = float(v.get("at") or 0)
+        return self.clock() - last >= ROBOT_EVERY and bool(self.active_campaigns()) and "robot" in self.h
+
+    def run_robot(self):
+        v, ver = self.kv.get("robot") or ({}, 0)
+        v = v or {}
+        won, nv = self.store.kv_put("robot", {"by": self.me, "at": self.clock(),
+                                              "last_ok": v.get("last_ok", 0)}, ver)
+        if not won:
+            return False
+        self.kv["robot"] = ({"by": self.me, "at": self.clock(), "last_ok": v.get("last_ok", 0)}, nv)
+        total_new = 0
+        ok_all = True
+        for cid, camp in self.active_campaigns().items():
+            if self.stop.is_set():
+                break
+            self.set_state(f"Robot UCall · đang xuất {camp.get('name') or cid}")
+            try:
+                calls = self.h["robot"](camp)
+            except Exception as e:
+                ok_all = False
+                self.log(f"Robot UCall lỗi ở chiến dịch {camp.get('name') or cid}: {e}")
+                continue
+            total_new += self.ingest(cid, calls)
+        if ok_all:
+            try:
+                self.store.kv_put("robot", {"by": self.me, "at": self.clock(), "last_ok": self.clock()}, nv)
+            except Exception:
+                pass
+        self.log(f"Robot UCall xong: {total_new} cuộc mới.")
+        return True
+
+    def ingest(self, campaign_id, calls):
+        n = 0
+        for c in calls:
+            if c["call_id"] in self.cache:
+                continue
+            row = {"call_id": c["call_id"], "campaign_id": campaign_id, "status": S_NEW, "version": 0,
+                   "data": {k: c.get(k) for k in ("phone", "name", "called_at", "duration", "full_url", "steps")}}
+            won, ver = self.store.put(row, 0)
+            if won:
+                row["version"] = ver
+                row["updated_at"] = now_iso(self.clock())
+                self.cache[c["call_id"]] = row
+                n += 1
+        return n
+
+    # ---- chọn việc
+    def pick(self):
+        with self.lock:
+            rows = list(self.cache.values())
+        camps = self.campaigns()
+        rows = [r for r in rows if r["campaign_id"] in camps]
+        push = [r for r in rows if r["status"] == S_PUSH or (r["status"] == S_ERR_PUSH and self._due(r))]
+        if push:
+            return "push", push
+        for cid in camps:
+            mine = [r for r in rows if r["campaign_id"] == cid]
+            ready = [r for r in mine if r["status"] == S_HEARD or (r["status"] == S_ERR_CL and self._due(r))
+                     or (r["status"] == S_SCORING and self._stale(r))]
+            if not ready:
+                continue
+            pending = any(r["status"] in (S_NEW, S_HEARING) for r in mine)
+            oldest = min(parse_iso(r.get("updated_at", "")) for r in ready)
+            if len(ready) >= EVAL_BATCH or not pending or self.clock() - oldest >= EVAL_WAIT:
+                return "score", ready[:EVAL_BATCH]
+        hear = [r for r in rows if r["status"] == S_NEW or (r["status"] == S_ERR_DL and self._due(r))
+                or (r["status"] == S_HEARING and self._stale(r))]
+        if hear:
+            hear.sort(key=lambda r: r["data"].get("called_at") or "")
+            return "hear", hear[:1]
+        return None, []
+
+    def step(self):
+        if self.robot_due():
+            try:
+                if self.run_robot():
+                    return True
+            except Exception as e:
+                self.log(f"Robot UCall lỗi: {e}")
+        kind, rows = self.pick()
+        if kind == "push":
+            return self.do_push(rows)
+        if kind == "score":
+            return self.do_score(rows)
+        if kind == "hear":
+            return self.do_hear(rows[0])
+        return False
+
+    # ---- nghe
+    def do_hear(self, r):
+        camp = self.campaigns().get(r["campaign_id"]) or {}
+        cur = self._save(r, S_HEARING, lock=True)
+        if not cur:
+            return True                    # máy kia đã nhận
+        self.set_state(f"Đang nghe · {cur['data'].get('phone')} ({camp.get('name') or r['campaign_id']})")
+        try:
+            res = self.h["hear"](cur, camp)
+        except Exception as e:
+            self.log(f"Nghe lỗi {cur['data'].get('phone')}: {e}")
+            self._fail(cur, S_ERR_DL, e)
+            return True
+        if res.get("filtered"):
+            self._save(cur, S_PUSH, heard={}, filtered=res["filtered"], score=0,
+                       reason=res["filtered"], tries=0, retry_at=0)
+        else:
+            self._save(cur, S_HEARD, heard=res.get("heard") or {}, tries=0, retry_at=0)
+        return True
+
+    # ---- chấm
+    def do_score(self, rows):
+        camp = self.campaigns().get(rows[0]["campaign_id"]) or {}
+        mine = []
+        for r in rows:
+            cur = self._save(r, S_SCORING, lock=True)
+            if cur:
+                mine.append(cur)
+        if not mine:
+            return True
+        self.set_state(f"Claude đang chấm {len(mine)} cuộc ({camp.get('name') or rows[0]['campaign_id']})")
+        try:
+            res = self.h["score"](mine, camp)
+        except Exception as e:
+            self.log(f"Claude lỗi: {e}")
+            for cur in mine:
+                self._fail(cur, S_ERR_CL, e)
+            cb = self.h.get("claude_error")
+            if cb:
+                cb(e)
+            return True
+        for cur in mine:
+            got = res.get(cur["call_id"])
+            if not got:
+                self._fail(cur, S_ERR_CL, "Claude không trả kết quả cho cuộc này")
+                continue
+            score = max(0, min(3, int(got.get("score") or 0)))
+            heard = cur["data"].get("heard") or {}
+            fixed = cur["data"].get("fixed") or {}
+            hold = (got.get("unsure") or any((v or {}).get("flag") in HOLD_FLAGS
+                                             for k, v in heard.items() if k not in fixed))
+            if cur["data"].get("reviewed"):
+                hold = False               # sếp đã nghe rồi thì không giữ nữa
+            status = S_REVIEW if hold and score < 3 else S_PUSH
+            self._save(cur, status, score=score, reason=got.get("reason", ""), guess=got.get("guess") or {},
+                       need_review=bool(hold), tries=0, retry_at=0)
+        return True
+
+    # ---- đẩy Sheet CRM
+    @staticmethod
+    def answers_text(d):
+        """Lời khách mỗi bước: sếp sửa > Claude đoán > máy nghe."""
+        if d.get("filtered"):
+            return f"({d['filtered']})"
+        heard, guess, fixed = d.get("heard") or {}, d.get("guess") or {}, d.get("fixed") or {}
+        names = [s["name"] for s in d.get("steps") or []] or list(heard)
+        lines = []
+        for n in names:
+            t = fixed.get(n) or guess.get(n) or (heard.get(n) or {}).get("text") or ""
+            if t:
+                lines.append(f"{n}: {t}")
+        return "\n".join(lines) or "(khách không nói gì)"
+
+    def crm_row(self, r, camp):
+        cols = dict(DEFAULT_CRM_COLS, **(camp.get("crm_cols") or {}))
+        d = r["data"]
+        row = {cols["phone"]: d.get("phone", ""), cols["answers"]: self.answers_text(d),
+               cols["score"]: str(d.get("score", 0))}
+        if camp.get("campaign_code"):
+            row[cols["campaign_code"]] = camp["campaign_code"]
+        if camp.get("campaign_label"):
+            row[cols["campaign_name"]] = camp["campaign_label"]
+        return row
+
+    def do_push(self, rows):
+        by_camp = {}
+        for r in rows:
+            by_camp.setdefault(r["campaign_id"], []).append(r)
+        for cid, rs in by_camp.items():
+            camp = self.campaigns().get(cid) or {}
+            if not camp.get("sheet_id"):
+                for r in rs:
+                    self._fail(r, S_ERR_PUSH, "chiến dịch chưa khai báo Google Sheet CRM")
+                continue
+            self.set_state(f"Đang ghi {len(rs)} cuộc lên Google Sheet ({camp.get('name') or cid})")
+            try:
+                self.store.crm(camp["sheet_id"], camp.get("tab") or "Leads", [self.crm_row(r, camp) for r in rs])
+            except Exception as e:
+                self.log(f"Ghi Google Sheet lỗi: {e}")
+                for r in rs:
+                    self._fail(r, S_ERR_PUSH, e)
+                continue
+            for r in rs:
+                self._save(r, S_DONE, pushed_at=now_iso(self.clock()), tries=0, retry_at=0)
+            self.log(f"Đã ghi {len(rs)} cuộc lên Google Sheet ({camp.get('name') or cid}).")
+        return True
+
+    # ---- sếp nghe lại
+    def save_review(self, call_id, fixes):
+        """fixes: {bước: câu sếp nghe được}. Ghi lại rồi đưa về "Đã nghe" để Claude chấm lại."""
+        with self.lock:
+            r = self.cache.get(call_id)
+        if not r:
+            raise KeyError("không thấy cuộc này")
+        for _ in range(3):
+            fixed = dict(r["data"].get("fixed") or {}, **fixes)
+            if self._save(r, S_HEARD, fixed=fixed, reviewed=True, tries=0, retry_at=0):
+                return True
+            self.refresh()
+            r = self.cache.get(call_id) or r
+        return False
+
+    # ---- vòng chạy nền
+    def loop(self, idle_sleep=60):
+        self.set_state("Đang khởi động")
+        last_full = 0
+        while not self.stop.is_set():
+            try:
+                full = self.clock() - last_full > 30 * 60
+                self.refresh(full=full)
+                if full:
+                    last_full = self.clock()
+                did = self.step()
+            except Exception as e:
+                self.log(f"Lỗi chế độ tự động: {e}")
+                did = False
+            if not did:
+                c = self.counts()
+                self.set_state(f"Rảnh · chờ nghe {c[S_REVIEW]}, lỗi {c[S_ERR_DL] + c[S_ERR_CL] + c[S_ERR_PUSH]}")
+                self.stop.wait(idle_sleep)
+        self.set_state("Đã dừng")
+
+
+# ----------------------------------------------------------------- Chấm điểm bằng Claude
+def build_score_system(camp, learned_pairs=()):
+    scale = "\n".join(f"- {s}: {t}" for s, t in SCORE_SCALE)
+    lines = ["Bạn là người đánh giá chất lượng khách hàng tiềm năng cho đội telesale ở Việt Nam.",
+             "Dữ liệu là lời khách nói trong cuộc gọi tự động (bot hỏi, khách trả lời), đã chuyển từ ghi âm "
+             "sang chữ bằng máy nên có thể sai chính tả hoặc thiếu chữ. Hãy đoán ý khách hợp lý.",
+             "", "THANG ĐIỂM (bắt buộc dùng đúng thang này):", scale]
+    if (camp.get("prompt") or "").strip():
+        lines += ["", "HƯỚNG DẪN RIÊNG CỦA CHIẾN DỊCH:", camp["prompt"].strip()]
+    qs = camp.get("questions") or {}
+    if qs:
+        lines += ["", "Câu bot hỏi ở từng bước:"] + [f"- {k}: {v}" for k, v in qs.items() if v]
+    if learned_pairs:
+        lines += ["", "NHỮNG LẦN SẾP ĐÃ NGHE LẠI VÀ SỬA (bước | máy nghe thành → khách thực sự nói):"]
+        lines += [f"- {s} | {h} → {f}" for s, h, f in learned_pairs]
+    lines += ["", "VIỆC 1 - ĐOÁN LẠI LỜI KHÁCH từng bước, sửa chữ nghe sai cho hợp lý, không bịa thêm ý. "
+              "Đoạn ghi [sếp đã sửa] thì giữ nguyên. Đoạn \"(không nghe rõ)\" không đoán được thì giữ nguyên.",
+              "VIỆC 2 - CHẤM ĐIỂM 0-3 theo thang trên, nêu lý do ngắn.",
+              "Nếu lời khách quá mù mờ để chấm chắc chắn thì đặt \"chac\": false.",
+              "", "Trả lời CHỈ bằng JSON đúng dạng:",
+              '{"ket_qua": [{"ma": "<mã cuộc>", "doan": {"<tên bước>": "<câu khách nói>"}, '
+              '"diem": <0-3>, "ly_do": "<ngắn>", "chac": true}]}',
+              "Mỗi cuộc đầu vào phải có đúng một kết quả."]
+    return "\n".join(lines)
+
+
+def build_score_input(calls):
+    items = []
+    for c in calls:
+        d = c["data"]
+        heard, fixed = d.get("heard") or {}, d.get("fixed") or {}
+        names = [s["name"] for s in d.get("steps") or []] or list(heard)
+        parts = []
+        for n in names:
+            if n in fixed:
+                parts.append(f"{n}: {fixed[n]} [sếp đã sửa]")
+            elif n in heard:
+                parts.append(f"{n}: {heard[n].get('text', '')}")
+        items.append({"ma": c["call_id"], "loi_khach": "\n".join(parts) or "(khách không nói gì)"})
+    return "Chấm các cuộc sau:\n" + json.dumps(items, ensure_ascii=False, indent=0)
+
+
+def parse_score_output(text):
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        raise ValueError("Claude không trả về JSON")
+    data = json.loads(m.group(0))
+    out = {}
+    for it in data.get("ket_qua", []):
+        ma = str(it.get("ma") or "").strip()
+        if not ma:
+            continue
+        try:
+            score = int(str(it.get("diem")).strip()[0])
+        except Exception:
+            score = 0
+        g = it.get("doan") if isinstance(it.get("doan"), dict) else {}
+        g = {k: str(v).replace("[sếp đã sửa]", "").strip() for k, v in g.items()}
+        out[ma] = {"score": score, "reason": str(it.get("ly_do") or "").strip(), "guess": g,
+                   "unsure": it.get("chac") is False}
+    return out
+
+
+# ----------------------------------------------------------------- Cập nhật phiên bản
+APP_FILES = ("ghiam2text.py", "tu_dong.py", "tu_dong_gui.py", "robot_ucall.py")
+
+
+def ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or "0")))
+
+
+def check_release(store, current):
+    """Trả về thông tin bản mới (dict) nếu có bản mới hơn current, không thì None."""
+    rel, _ = store.kv().get("release") or (None, 0)
+    if isinstance(rel, dict) and ver_tuple(rel.get("version")) > ver_tuple(current):
+        return rel
+    return None
+
+
+def apply_release(store, rel, code_dir, launcher_version):
+    """Tải gói .zip bản mới qua n8n, kiểm sha256, sao lưu bản đang chạy rồi thay file.
+    Trả về câu báo. Lỗi thì raise, file đang chạy giữ nguyên."""
+    import io
+    import shutil
+    import zipfile
+    need = int(rel.get("min_launcher") or 1)
+    if launcher_version < need:
+        raise RuntimeError(f"Bản {rel.get('version')} cần cài bản đầy đủ mới (thêm thư viện). "
+                           "Sếp nhờ Claude cài lại bản đầy đủ.")
+    data = store.file(rel["drive_id"])
+    if hashlib.sha256(data).hexdigest() != rel.get("sha256"):
+        raise RuntimeError("File tải về bị hỏng (sai mã kiểm tra), chưa cập nhật. Thử lại sau.")
+    z = zipfile.ZipFile(io.BytesIO(data))
+    names = [n for n in z.namelist() if n in APP_FILES or n == "version.json"]
+    if "ghiam2text.py" not in names:
+        raise RuntimeError("Gói cập nhật thiếu ghiam2text.py.")
+    for n in names:
+        if n.endswith(".py"):
+            compile(z.read(n).decode("utf-8"), n, "exec")      # hỏng cú pháp thì không thay
+    os.makedirs(code_dir, exist_ok=True)
+    bak = os.path.join(code_dir, "_truoc_cap_nhat")
+    shutil.rmtree(bak, ignore_errors=True)
+    os.makedirs(bak, exist_ok=True)
+    for n in APP_FILES + ("version.json",):
+        p = os.path.join(code_dir, n)
+        if os.path.exists(p):
+            shutil.copy2(p, os.path.join(bak, n))
+    for n in names:
+        tmp = os.path.join(code_dir, n + ".moi")
+        with open(tmp, "wb") as f:
+            f.write(z.read(n))
+        os.replace(tmp, os.path.join(code_dir, n))
+    return f"Đã cập nhật lên bản {rel.get('version')}. Phần mềm sẽ mở lại."
