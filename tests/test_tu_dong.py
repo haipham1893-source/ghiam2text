@@ -165,3 +165,17 @@ def test_parse_score_output_and_excel():
 def test_norm_phone():
     assert T.norm_phone("+84 904 734 688") == "84904734688"
     assert T.norm_phone("0904734688") == "84904734688"
+
+
+def test_row_to_call_ucall_json():
+    import robot_ucall
+    r = {"id": "u1", "phone_number": "+84900000123", "contact_name": "nguyễn văn a", "start_at": "2026-11-26T11:13:24.8",
+         "duration": 36.0, "record": "https://x/full.wav",
+         "call_results": {"b1": {"name": "Trả lời 1", "text": "có giá chưa", "audio": "https://x/1.wav"},
+                          "b2": {"name": "Nhu cầu", "text": "", "audio": "https://x/2.wav"},
+                          "b3": {"name": "Kết thúc", "text": "ừ"}}}
+    c = robot_ucall.row_to_call(r)
+    assert [s["name"] for s in c["steps"]] == ["Trả lời 1", "Nhu cầu"]
+    assert c["steps"][0]["url"] == "https://x/1.wav" and c["steps"][0]["ucall_text"] == "có giá chưa"
+    assert c["full_url"] == "https://x/full.wav" and c["duration"] == 36.0
+    assert T.norm_phone(c["phone"]) == "84900000123"

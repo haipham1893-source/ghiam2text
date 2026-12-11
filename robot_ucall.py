@@ -191,7 +191,8 @@ def row_to_call(r):
                 url = v
                 break
         if url:
-            steps.append({"name": str(b.get("name") or "").strip() or "Bước", "url": url})
+            steps.append({"name": str(b.get("name") or "").strip() or "Bước", "url": url,
+                          "ucall_text": str(b.get("text") or "").strip()})
     try:
         dur = float(r.get("duration") or 0)
     except Exception:
@@ -205,7 +206,7 @@ def row_to_call(r):
 
 
 # Tên trường chứa link ghi âm từng bước trong call_results (xem dữ liệu gốc khi UCall đổi)
-AUDIO_KEYS = ("record", "audio", "audio_url", "record_url", "file", "url", "link")
+AUDIO_KEYS = ("audio", "record", "audio_url", "record_url", "file", "url", "link")
 
 
 def save_failure(page, out_dir):
