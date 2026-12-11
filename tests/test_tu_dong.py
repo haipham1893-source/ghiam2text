@@ -179,3 +179,23 @@ def test_row_to_call_ucall_json():
     assert c["steps"][0]["url"] == "https://x/1.wav" and c["steps"][0]["ucall_text"] == "có giá chưa"
     assert c["full_url"] == "https://x/full.wav" and c["duration"] == 36.0
     assert T.norm_phone(c["phone"]) == "84900000123"
+
+
+def test_rules_score_zero_not_pushed_and_custom_rules():
+    fake = setup_store()
+    log = []
+    h = hooks(log)
+    h["score"] = lambda calls, camp: {c["call_id"]: {"score": int(c["call_id"][-1]) % 4, "reason": "x"} for c in calls}
+    a = T.Engine(T.Store(fake), "A", h)
+    drain([a])
+    # id0 (0 điểm) và id4 (0 điểm) không lên Sheet, vẫn kết thúc
+    assert set(fake.sheet) == {"84900000001", "84900000002", "84900000003"}
+    assert fake.calls["id0"]["status"] == T.S_DONE and T.Store(fake).calls(None)[0] is not None
+    d0 = fake.calls["id0"]["data"]
+    assert (json.loads(d0) if isinstance(d0, str) else d0)["skipped"]
+    # quy tắc chung: chỉ đẩy điểm 3, không ghi lời khách
+    fake2 = setup_store()
+    fake2.kv["rules"] = (json.dumps({"push_scores": [3], "write_answers": False}), 1)
+    b = T.Engine(T.Store(fake2), "B", h)
+    drain([b])
+    assert set(fake2.sheet) == {"84900000003"} and "Ten" not in fake2.sheet["84900000003"]

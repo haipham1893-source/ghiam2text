@@ -73,6 +73,7 @@ def build(G, ui):
     mk(btns, "🔑  Tài khoản UCall", lambda: ucall_account())
     mk(btns, "🌐  Mở trình duyệt robot", lambda: open_robot_browser(), "#0F766E")
     mk(btns, "⟳  Robot lấy cuộc ngay", lambda: robot_now(), "#7C3AED")
+    mk(btns, "⚖  Quy tắc chung", lambda: edit_rules(), "#B45309")
     msg = ctk.CTkLabel(c1, text="", font=F(12), anchor="w", justify="left", wraplength=900)
     msg.pack(fill="x", padx=16, pady=(0, 6))
     logbox = ctk.CTkTextbox(c1, height=110, font=F(11))
@@ -247,6 +248,91 @@ def build(G, ui):
                 (c.get("tab") or "Leads") + " · " + (c.get("sheet_id") or "chưa có")[:16],
                 busy if eng else "–", cnt.get(T.S_REVIEW, "–"), cnt.get(T.S_DONE, "–"), err if eng else "–"))
 
+    # ================================================= Quy tắc
+    def rules_editor(parent, values, enabled=True):
+        """Vẽ các ô quy tắc (T.RULE_LABELS) vào parent; trả hàm đọc giá trị."""
+        getters = {}
+        for key, label, kind in T.RULE_LABELS:
+            row = ctk.CTkFrame(parent, fg_color="transparent")
+            row.pack(fill="x", padx=6, pady=3)
+            ctk.CTkLabel(row, text=label, font=F(12), anchor="w").pack(side="left")
+            v = values.get(key, T.DEFAULT_RULES[key])
+            if kind == "bool":
+                var = tk.BooleanVar(value=bool(v))
+                ctk.CTkSwitch(row, text="", variable=var, width=46).pack(side="right")
+                getters[key] = var.get
+            elif kind == "int":
+                e = ctk.CTkEntry(row, width=80, height=30)
+                e.insert(0, str(v))
+                e.pack(side="right")
+                getters[key] = (lambda e=e: int(float(e.get().strip() or 0)))
+            else:
+                box = ctk.CTkFrame(row, fg_color="transparent")
+                box.pack(side="right")
+                vs = {}
+                for sc in range(4):
+                    vs[sc] = tk.BooleanVar(value=sc in (v or []))
+                    ctk.CTkCheckBox(box, text=str(sc), variable=vs[sc], width=48).pack(side="left")
+                getters[key] = (lambda vs=vs: [sc for sc in range(4) if vs[sc].get()])
+        return lambda: {k: g() for k, g in getters.items()}
+
+    def edit_rules():
+        win = ctk.CTkToplevel(root)
+        win.title("Quy tắc chung")
+        win.geometry("640x470")
+        win.transient(root)
+        win.grab_set()
+        ctk.CTkLabel(win, text="Quy tắc chung cho mọi chiến dịch", font=F(15, "bold"), anchor="w").pack(
+            fill="x", padx=18, pady=(14, 0))
+        ctk.CTkLabel(win, text="Thang điểm: " + " · ".join(f"{s} {t}" for s, t in T.SCORE_SCALE) +
+                     "\nChiến dịch nào cần khác thì bật \"Quy tắc riêng\" trong cài đặt chiến dịch. "
+                     "Hai máy dùng chung bảng này.", font=F(11), text_color=MUTED, anchor="w", justify="left",
+                     wraplength=600).pack(fill="x", padx=18, pady=(2, 8))
+        box = ctk.CTkFrame(win)
+        box.pack(fill="both", expand=True, padx=14, pady=4)
+        info = ctk.CTkLabel(win, text="Đang tải...", font=F(12), text_color=MUTED)
+        info.pack(fill="x", padx=18)
+        holder = {}
+
+        def loaded(res):
+            v, ver = res
+            holder["ver"] = ver
+            holder["get"] = rules_editor(box, T.merge_rules(v))
+            info.configure(text="")
+
+        def save():
+            if "get" not in holder:
+                return
+            try:
+                val = holder["get"]()
+            except ValueError:
+                info.configure(text="Ô số phải là số.", text_color="#DC2626")
+                return
+
+            def work():
+                store = G.auto_store()
+                for _ in range(4):
+                    _v, ver = store.kv().get("rules") or ({}, 0)
+                    won, _ = store.kv_put("rules", val, ver)
+                    if won:
+                        return True
+                raise RuntimeError("máy kia đang sửa cùng lúc, thử lại")
+
+            def done(_r):
+                msg.configure(text="✓ Đã lưu quy tắc chung. Áp dụng cho các cuộc chấm/đẩy từ giờ.",
+                              text_color="#16A34A")
+                win.grab_release()
+                win.destroy()
+            bg(work, done, lambda e: info.configure(text=f"Chưa lưu được: {e}", text_color="#DC2626"))
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=16, pady=10)
+        ctk.CTkButton(bar, text="💾  Lưu", width=120, height=36, font=F(13, "bold"), command=save).pack(side="right")
+        ctk.CTkButton(bar, text="Huỷ", width=90, height=36, fg_color="transparent", border_width=1,
+                      text_color=("#0F172A", "#E2E8F0"),
+                      command=lambda: (win.grab_release(), win.destroy())).pack(side="right", padx=8)
+        bg(lambda: G.auto_store().kv().get("rules") or ({}, 0), loaded,
+           lambda e: info.configure(text=f"Chưa đọc được: {e}", text_color="#DC2626"))
+
     def save_campaign(cid, data, done):
         def work():
             store = G.auto_store()
@@ -292,8 +378,6 @@ def build(G, ui):
         row("Tên tab trong Sheet", "tab")
         row("CampaignID ghi vào Sheet khi thêm dòng mới", "campaign_code", "Ví dụ VCVHTelesale. Để trống thì không ghi.")
         row("TenChienDich ghi vào Sheet khi thêm dòng mới", "campaign_label", "Ví dụ Voucher_Vinhomes.")
-        row("Bỏ qua cuộc gọi dưới N giây (0 = không bỏ)", "min_call_sec")
-        row("Bỏ qua khách trả lời chưa tới N câu (0 = không bỏ)", "min_answers")
         ctk.CTkLabel(fr, text="Kịch bản (gợi ý cho máy nghe)", font=F(12, "bold"), anchor="w").pack(fill="x", padx=6,
                                                                                                     pady=(8, 0))
         scripts = ["(không dùng)"] + G.list_scripts()
@@ -311,9 +395,13 @@ def build(G, ui):
         md.set(c.get("model") or "sonnet")
         ctk.CTkLabel(fr, text="Model Claude", font=F(12, "bold"), anchor="w").pack(fill="x", padx=6, pady=(8, 0))
         md.pack(fill="x", padx=6, pady=2)
-        rp = tk.BooleanVar(value=c.get("only_reply", True))
-        ctk.CTkSwitch(fr, text="Chỉ lấy cuộc \"Có phản hồi bot\"", variable=rp, font=F(12)).pack(anchor="w", padx=6,
-                                                                                               pady=(10, 0))
+        own = tk.BooleanVar(value=bool(c.get("rules")))
+        ctk.CTkSwitch(fr, text="Quy tắc riêng cho chiến dịch này (tắt = theo Quy tắc chung)", variable=own,
+                      font=F(12, "bold")).pack(anchor="w", padx=6, pady=(12, 2))
+        rbox = ctk.CTkFrame(fr)
+        rbox.pack(fill="x", padx=6, pady=2)
+        base = {k: c[k] for k in ("min_call_sec", "min_answers") if c.get(k)}
+        get_rules = rules_editor(rbox, T.merge_rules(c.get("_rules") or {}, base, c.get("rules")))
         en = tk.BooleanVar(value=c.get("enabled", True))
         ctk.CTkSwitch(fr, text="Đang theo dõi chiến dịch này", variable=en, font=F(12)).pack(anchor="w", padx=6,
                                                                                              pady=10)
@@ -335,19 +423,20 @@ def build(G, ui):
             if script and os.path.exists(G.script_path(script)):
                 stext = open(G.script_path(script), encoding="utf-8-sig").read()
 
-            def num(k):
-                try:
-                    return int(float(fields[k].get().strip() or 0))
-                except Exception:
-                    return 0
+            try:
+                own_rules = get_rules() if own.get() else None
+            except ValueError:
+                mb.showwarning("Chiến dịch", "Ô số trong quy tắc phải là số.")
+                return
             data = dict(c, id=new_id, name=name, report_url=fields["report_url"].get().strip(),
                         sheet_id=G.sheet_id_from(fields["sheet_link"].get()), tab=fields["tab"].get().strip() or "Leads",
                         campaign_code=fields["campaign_code"].get().strip(),
-                        campaign_label=fields["campaign_label"].get().strip(), min_call_sec=num("min_call_sec"),
-                        min_answers=num("min_answers"), script=script, script_text=stext,
-                        prompt=pr.get("1.0", "end").strip(), model=md.get(), enabled=bool(en.get()),
-                        only_reply=bool(rp.get()))
+                        campaign_label=fields["campaign_label"].get().strip(), rules=own_rules,
+                        min_call_sec=0, min_answers=0, script=script, script_text=stext,
+                        prompt=pr.get("1.0", "end").strip(), model=md.get(), enabled=bool(en.get()))
             data.pop("sheet_link", None)
+            data.pop("_rules", None)
+            data.pop("only_reply", None)
             save_campaign(new_id, data, close)
         ctk.CTkButton(bar, text="💾  Lưu", width=120, height=36, font=F(13, "bold"), command=save).pack(side="right")
         ctk.CTkButton(bar, text="Huỷ", width=90, height=36, fg_color="transparent", border_width=1,

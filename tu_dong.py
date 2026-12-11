@@ -31,7 +31,8 @@ S_HEARD = "Đã nghe"
 S_SCORING = "Đang chấm"
 S_PUSH = "Chờ đẩy"
 S_REVIEW = "Chờ nghe"
-S_DONE = "Đã đẩy"
+S_DONE = "Đã đẩy"                # trạng thái cuối (n8n dọn theo trạng thái này)
+#   cuộc 0 điểm / bị lọc KHÔNG đẩy lên Sheet: lưu S_DONE kèm data["skipped"] = lý do (hiện là "Bỏ")
 S_ERR_DL = "Lỗi tải"
 S_ERR_CL = "Lỗi Claude"
 S_ERR_PUSH = "Lỗi đẩy"
@@ -44,6 +45,37 @@ EVAL_WAIT = 10 * 60           # hoặc khi cuộc đã nghe chờ quá 10 phút
 MAX_TRIES = 5                 # lỗi tải / Claude / đẩy: thử lại tối đa 5 lần
 RETRY_BASE = 5 * 60           # giãn cách thử lại: 5, 10, 20, 40, 80 phút
 HOLD_FLAGS = ("nghi bịa câu", "độ tin cậy thấp")   # đoạn có cờ này thì giữ lại cho sếp nghe
+
+# Quy tắc chung (sếp chỉnh ở bảng "Quy tắc", lưu Config key "rules"; chiến dịch có thể ghi đè ở camp["rules"])
+DEFAULT_RULES = {
+    "push_scores": [1, 2, 3],     # điểm được đẩy lên Sheet CRM (0 = bỏ)
+    "hold_unsure": True,          # Claude không chắc -> giữ lại chờ sếp nghe
+    "hold_flags": True,           # máy nghe nghi bịa câu / độ tin cậy thấp -> giữ lại chờ sếp nghe
+    "urgent_scores": [3],         # điểm này đẩy ngay kể cả đang bị giữ (sếp vẫn nghe lại sau)
+    "min_call_sec": 0,            # bỏ cuộc gọi ngắn hơn N giây (0 = không bỏ)
+    "min_answers": 0,             # bỏ khách trả lời ít hơn N câu (0 = không bỏ)
+    "only_reply": True,           # robot chỉ lấy cuộc "Có phản hồi bot"
+    "write_answers": True,        # ghi lời khách vào cột Ten (tắt = chỉ ghi điểm)
+}
+RULE_LABELS = [
+    ("push_scores", "Điểm được đẩy lên Sheet", "scores"),
+    ("urgent_scores", "Điểm đẩy ngay kể cả đang chờ nghe", "scores"),
+    ("hold_flags", "Giữ lại chờ sếp nghe khi máy nghe nghi bịa / không chắc", "bool"),
+    ("hold_unsure", "Giữ lại chờ sếp nghe khi Claude không chắc", "bool"),
+    ("min_call_sec", "Bỏ cuộc gọi ngắn hơn (giây, 0 = không bỏ)", "int"),
+    ("min_answers", "Bỏ khách trả lời ít hơn (câu, 0 = không bỏ)", "int"),
+    ("only_reply", "Robot chỉ lấy cuộc \"Có phản hồi bot\"", "bool"),
+    ("write_answers", "Ghi lời khách vào cột Ten", "bool"),
+]
+
+
+def merge_rules(*layers):
+    out = dict(DEFAULT_RULES)
+    for lay in layers:
+        for k, v in (lay or {}).items():
+            if k in DEFAULT_RULES and v is not None and v != "":
+                out[k] = v
+    return out
 
 SCORE_SCALE = [
     (0, "Bỏ đi: không quan tâm, không trả lời, từ chối, nhầm số"),
@@ -264,7 +296,14 @@ class Engine:
 
     def campaigns(self):
         v = (self.kv.get("campaigns") or ({}, 0))[0] or {}
-        return {k: c for k, c in v.items() if isinstance(c, dict)}
+        g = (self.kv.get("rules") or ({}, 0))[0] or {}
+        out = {}
+        for k, c in v.items():
+            if isinstance(c, dict):
+                # chiến dịch cũ có min_call_sec/min_answers/only_reply riêng: coi như ghi đè
+                old = {x: c.get(x) for x in ("min_call_sec", "min_answers") if c.get(x)}
+                out[k] = dict(c, _rules=merge_rules(g, old, c.get("rules")))
+        return out
 
     def active_campaigns(self):
         return {k: c for k, c in self.campaigns().items() if c.get("enabled", True)}
@@ -442,7 +481,7 @@ class Engine:
             self._fail(cur, S_ERR_DL, e)
             return True
         if res.get("filtered"):
-            self._save(cur, S_PUSH, heard={}, filtered=res["filtered"], score=0,
+            self._save(cur, S_DONE, heard={}, filtered=res["filtered"], score=0, skipped=res["filtered"],
                        reason=res["filtered"], tries=0, retry_at=0)
         else:
             self._save(cur, S_HEARD, heard=res.get("heard") or {}, tries=0, retry_at=0)
@@ -477,13 +516,18 @@ class Engine:
             score = max(0, min(3, int(got.get("score") or 0)))
             heard = cur["data"].get("heard") or {}
             fixed = cur["data"].get("fixed") or {}
-            hold = (got.get("unsure") or any((v or {}).get("flag") in HOLD_FLAGS
-                                             for k, v in heard.items() if k not in fixed))
+            rl = camp.get("_rules") or DEFAULT_RULES
+            hold = ((rl["hold_unsure"] and got.get("unsure")) or
+                    (rl["hold_flags"] and any((v or {}).get("flag") in HOLD_FLAGS
+                                              for k, v in heard.items() if k not in fixed)))
             if cur["data"].get("reviewed"):
                 hold = False               # sếp đã nghe rồi thì không giữ nữa
-            status = S_REVIEW if hold and score < 3 else S_PUSH
+            status = S_REVIEW if hold and score not in rl["urgent_scores"] else S_PUSH
+            extra = {}
+            if status == S_PUSH and score not in rl["push_scores"]:
+                status, extra = S_DONE, {"skipped": f"{score} điểm, quy tắc không đẩy"}
             self._save(cur, status, score=score, reason=got.get("reason", ""), guess=got.get("guess") or {},
-                       need_review=bool(hold), tries=0, retry_at=0)
+                       need_review=bool(hold), tries=0, retry_at=0, **extra)
         return True
 
     # ---- đẩy Sheet CRM
@@ -504,8 +548,9 @@ class Engine:
     def crm_row(self, r, camp):
         cols = dict(DEFAULT_CRM_COLS, **(camp.get("crm_cols") or {}))
         d = r["data"]
-        row = {cols["phone"]: d.get("phone", ""), cols["answers"]: self.answers_text(d),
-               cols["score"]: str(d.get("score", 0))}
+        row = {cols["phone"]: d.get("phone", ""), cols["score"]: str(d.get("score", 0))}
+        if (camp.get("_rules") or DEFAULT_RULES)["write_answers"]:
+            row[cols["answers"]] = self.answers_text(d)
         if camp.get("campaign_code"):
             row[cols["campaign_code"]] = camp["campaign_code"]
         if camp.get("campaign_label"):
@@ -514,7 +559,14 @@ class Engine:
 
     def do_push(self, rows):
         by_camp = {}
+        camps = self.campaigns()
         for r in rows:
+            rl = (camps.get(r["campaign_id"]) or {}).get("_rules") or DEFAULT_RULES
+            sc = int(r["data"].get("score") or 0)
+            if r["data"].get("filtered") or sc not in rl["push_scores"]:
+                self._save(r, S_DONE, skipped=r["data"].get("filtered") or f"{sc} điểm, quy tắc không đẩy",
+                           tries=0, retry_at=0)
+                continue
             by_camp.setdefault(r["campaign_id"], []).append(r)
         for cid, rs in by_camp.items():
             camp = self.campaigns().get(cid) or {}

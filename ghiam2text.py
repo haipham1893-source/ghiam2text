@@ -1843,7 +1843,7 @@ class ReviewBook:
 
 # ----------------------------------------------------------------- Giao diện mới
 # ----------------------------------------------------------------- Chế độ tự động (robot UCall → Sheet CRM)
-APP_VERSION = "12.3"
+APP_VERSION = "12.4"
 AUTO_FILE = os.path.join(SCRIPT_DIR, "_tu_dong.json")       # bật/tắt tự động trên máy này
 ROBOT_PROFILE = os.path.join(APP_DIR, "robot_profile")       # trình duyệt riêng của robot (giữ phiên đăng nhập)
 ROBOT_FAIL_DIR = os.path.join(APP_DIR, "robot_loi")
@@ -1970,11 +1970,13 @@ class AutoHooks:
 
     def hear(self, call, camp):
         d = call["data"]
-        min_sec = int(camp.get("min_call_sec") or 0)
+        import tu_dong
+        rl = camp.get("_rules") or tu_dong.DEFAULT_RULES
+        min_sec = int(rl.get("min_call_sec") or 0)
         if min_sec and float(d.get("duration") or 0) < min_sec:
             return {"filtered": f"cuộc gọi dưới {min_sec} giây"}
         steps = d.get("steps") or []
-        min_ans = int(camp.get("min_answers") or 0)
+        min_ans = int(rl.get("min_answers") or 0)
         if min_ans and len(steps) < min_ans:
             return {"filtered": f"khách chỉ trả lời {len(steps)} câu"}
         name = campaign_script(camp)
@@ -2010,7 +2012,7 @@ class AutoHooks:
         url = (camp.get("report_url") or "").strip()
         if not url:
             raise RuntimeError("chiến dịch chưa có link trang báo cáo UCall")
-        quality = "REPLY" if camp.get("only_reply", True) else ""
+        quality = "REPLY" if (camp.get("_rules") or {}).get("only_reply", True) else ""
         try:
             rows, newest = robot_ucall.pull_leads(url, ROBOT_PROFILE, ROBOT_FAIL_DIR, moc, quality, self.log_fn)
         except robot_ucall.RobotNeedsFix as e:
