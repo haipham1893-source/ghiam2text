@@ -151,6 +151,8 @@ def build(G, ui):
 
     def toggle_auto():
         G.write_auto(enabled=bool(on_var.get()))
+        if on_var.get() and boot_var.get():
+            bg(lambda: G.set_startup(True))
         start() if on_var.get() else stop()
 
     def toggle_boot():
