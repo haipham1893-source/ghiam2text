@@ -30,6 +30,7 @@
 | Mã | Việc | R | Phụ thuộc | Kiểm tra xong khi |
 |---|---|---|---|---|
 | T12b | M1b AI tự sửa robot: sao lưu, gọi claude -p giới hạn thư mục, chạy thử, khôi phục | R17 | T2 | Làm hỏng cố ý 1 bộ chọn → tự sửa lại hoặc khôi phục + báo |
+| T17 | Launcher + nút Cập nhật phiên bản + quy trình phát hành | R18, R19 | T1 | Đăng bản thử → app cập nhật và mở lại đúng bản |
 | T13 | Trang Tổng quan (đếm theo trạng thái, máy đang làm gì) | R11 | T3 | Số khớp với bảng Calls |
 | T14 | Dọn dữ liệu: tắt lưu lượt chạy thành công, xóa cuộc đã đẩy sau 30 ngày | R12 | T2–T4 | Sau 1 tuần chỉ còn lượt lỗi |
 | T15 | Kiểm luồng Excel tay v11 vẫn chạy | R13 | T5 | Chạy 1 file Excel cũ như v11l |

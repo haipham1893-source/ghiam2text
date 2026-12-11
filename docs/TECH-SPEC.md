@@ -1,4 +1,4 @@
-# TECH-SPEC — GhiAm2Text tự động (v0.4, 10/12/2026 — đổi sang robot web)
+# TECH-SPEC — GhiAm2Text tự động (v0.5, 11/12/2026)
 
 ## 1. Kiến trúc tổng thể
 
@@ -96,7 +96,7 @@ Nhu cầu: để anh xem`, `ChatLuongKhach` = 2. Không thấy thì thêm dòng 
 
 ## 4. Tích hợp ngoài
 - **UCall (web)**: https://app.ucall.vn/dashboard, Next.js, đăng nhập email + mật khẩu (Google không tự động được). Mật khẩu ở Windows Credential Manager (thư viện `keyring`), không ghi ra file, không gửi lên n8n. Robot dùng Playwright + Chromium cài kèm app (~150 MB). Môi trường cloud của Claude bị chặn app.ucall.vn nên mọi thử nghiệm robot làm trên máy sếp.
-- **UCall (API, để sau)**: `admin.ucall.vn/api` với `x-api-key`; dùng cho R14/R15 khi có key.
+- **UCall API**: không dùng (tính phí).
 - **Claude**: `claude -p` gói Max trên từng máy, như v11l. Hết phiên thì app hiện thông báo khay và nút "🔑 Đăng nhập Claude". Nếu cả 2 máy hết phiên thì cuộc dừng ở "Đã nghe", không mất.
 - **CRM = Google Sheet**: n8n dùng credential Google (cần cấp quyền Sheets nếu credential hiện tại chỉ có Drive). Sheet có hệ thống phân lead riêng chạy mỗi 15 phút (tab Rules), nên M3 chỉ ghi đúng 2 ô của một dòng, hoặc thêm 1 dòng. Ghi theo lô (gom các cuộc trong 1 lượt) để không chạm hạn mức API Google (60 lần ghi/phút/người dùng).
 - **n8n**: tự host, đã có workflow đồng bộ job v10. Workflow mới tắt lưu lượt chạy thành công.
@@ -119,7 +119,9 @@ Nhu cầu: để anh xem`, `ChatLuongKhach` = 2. Không thấy thì thêm dòng 
 | D1 | Whisper trên máy | Transcript UCall | Sếp chốt; chất lượng đang ổn, còn tinh chỉnh được |
 | D2 | Claude Max qua `claude -p` | API key trong n8n | Sếp chốt; không tốn thêm tiền. Đổi lại: cần máy bật và còn phiên đăng nhập |
 | D3 | Robot web xuất Excel mỗi 30' (sếp chọn 10/12) | API customer_report; webhook | File Excel web chắc có link từng bước; không phải chờ API key. Đổi lại: kém bền, cần tự đăng nhập + AI tự sửa (R16, R17) |
-| D7 | Đẩy số lên UCall (giai đoạn 2) qua API | Robot tải file lên | API 1 lệnh, không phải bấm, không có nguy cơ bấm nhầm bật chiến dịch |
+| D7 | Đẩy số lên UCall (giai đoạn 2) bằng robot | API | API tính phí |
+| D8 | n8n chỉ là kho dữ liệu mỏng (đọc/ghi bảng có số version, ghi Sheet, tải file); máy trạng thái + khóa nằm trong app | Logic trên n8n | Logic Python thử được trên máy/cloud, n8n ít node, ít lỗi; khóa dùng version (ghi kèm version cũ, lệch thì thua) |
+| D9 | Cập nhật: exe "vỏ" chứa mọi thư viện, mã app (ghiam2text.py) nằm ngoài ở APP\\app\\, cập nhật chỉ tải file .py (~250 KB) qua n8n từ Drive | Tải lại cả exe (~300 MB) | Nhẹ, nhanh, qua được webhook; bản cần thư viện mới thì đòi cài đầy đủ (R19) |
 | D4 | Hàng chờ theo từng cuộc trên Data Table | Job theo file Excel như v10 | Cuộc đến rải rác, chia việc theo cuộc thì 2 máy chia đều, nghe lại từng cuộc |
 | D5 | n8n ghi Google Sheet | Máy ghi Sheet | Thử lại tập trung, quyền Google chỉ cấp cho n8n, không lưu trên máy |
 | D6 | Máy giữ model Whisper trong RAM khi chạy ẩn | Nạp lại mỗi lần | Nạp model mất vài phút; RAM 16 GB đủ |
@@ -134,3 +136,9 @@ Nhu cầu: để anh xem`, `ChatLuongKhach` = 2. Không thấy thì thêm dòng 
 5. Link ghi âm UCall có thể hết hạn: cần kiểm thời hạn khi có API.
 6. SĐT trùng nhiều dòng trong Sheet (cột TrungLap): ghi vào dòng mới nhất (giả định, chờ duyệt).
 7. Hệ thống phân lead của sếp có thể đọc/ghi cùng lúc: chỉ ghi ô, không chèn/xoá dòng giữa bảng.
+
+## 9. Cập nhật phiên bản (R18, R19)
+- `GhiAm2Text.exe` build từ `launcher.py`: import sẵn mọi thư viện (faster_whisper, ctranslate2, av, customtkinter, pystray, playwright, keyring…), rồi nạp `APP\app\ghiam2text.py` nếu có, không thì dùng bản đóng gói kèm. `LAUNCHER_VERSION` là số nguyên.
+- Thông tin bản mới nằm trong bảng Config trên n8n, khóa `release`: `{"version":"12.1","min_launcher":1,"drive_id":"…","sha256":"…","notes":"…"}`.
+- App kiểm khi mở và mỗi 6 giờ; có bản mới thì hiện nút cam "⬆ Cập nhật 12.1" ở thanh bên. Bấm: tải qua action `file_pull`, so sha256, chép bản cũ sang `app\_backup\<version>.py`, ghi file mới, khởi động lại. Nếu `min_launcher` > LAUNCHER_VERSION thì báo phải cài bản đầy đủ.
+- Phát hành (Claude làm): commit, tải .py lên Drive thư mục GhiAm2Text_Jobs, cập nhật khóa `release`.

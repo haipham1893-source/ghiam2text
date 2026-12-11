@@ -1,4 +1,4 @@
-# PRD — GhiAm2Text tự động (v0.4, 10/12/2026 — đổi sang robot web)
+# PRD — GhiAm2Text tự động (v0.5, 11/12/2026 — robot web, bỏ API, thêm cập nhật phiên bản)
 
 ## 1. Bối cảnh và mục tiêu
 Hiện sếp phải xuất Excel từ UCall, mở app, chọn file, chờ nghe, rồi tự chép kết quả sang nơi khác. Bản nâng cấp tự làm toàn bộ việc đó: **UCall gọi xong → hệ thống tự kéo kết quả → Whisper nghe lời khách → Claude chấm điểm → ghi lên Google Sheet CRM của sếp** (ví dụ file "CRM_DataTong Voucher Vinhomes", tab Leads). Sếp chỉ còn hai việc: đẩy data lên UCall và nghe lại những cuộc bị giữ.
@@ -44,12 +44,14 @@ Trên trang "Chiến dịch", sếp thêm chiến dịch mới: mã chiến dị
 | R16 | Robot tự đăng nhập lại khi hết phiên (email + mật khẩu lưu trong Windows Credential Manager, sếp nhập 1 lần) | Bắt buộc | Xóa cookie phiên → lượt sau robot tự đăng nhập và xuất được file, sếp không phải làm gì |
 | R17 | Robot lỗi do UCall đổi giao diện thì app gọi Claude Max trên máy sửa file robot (chỉ file robot), chạy thử; hỏng thì quay lại bản cũ và báo sếp | Bắt buộc | Đổi cố ý 1 bộ chọn trong file robot → lượt sau Claude sửa lại và xuất được file; nếu Claude không sửa được thì file robot về bản cũ và app báo trên khay |
 | R13 | Vẫn dùng được luồng Excel tay như v11 | Nên có | Chọn file Excel UCall → chạy như v11l |
-| R14 | Lấy kết quả qua API/webhook UCall (khi có API key) làm phương án song song | Để sau | — |
-| R15 | Tự đẩy số lên UCall (ưu tiên qua API import_excel/customer vì đơn giản và bền hơn robot) | Để sau | — |
+| R18 | Nút "Cập nhật phiên bản": xem bản mới, ghi chú thay đổi, bấm là tải về, kiểm tra, sao lưu bản cũ, khởi động lại; app tự báo khi có bản mới | Bắt buộc | Đăng bản 12.1 → app bản 12.0 hiện "Có bản 12.1"; bấm cập nhật → app mở lại ở 12.1, kịch bản/cài đặt còn nguyên; bản tải về hỏng (sai sha256) thì không thay và báo |
+| R19 | Bản mới cần thêm thư viện thì app báo phải cài bản đầy đủ (không tự cập nhật nửa vời) | Nên có | Đăng bản đòi launcher mới → app bản cũ hiện thông báo cài đầy đủ, không thay file |
+| R15 | Robot tự đẩy file số lên UCall | Để sau | — |
 
 ## 4. Ngoài phạm vi
 - Dùng transcript của UCall thay Whisper.
 - Dùng Claude API key (tính phí theo lượt).
+- API UCall (UCall tính phí, sếp không dùng — 11/12/2026).
 - Chạy Whisper trên cloud hoặc trên server n8n.
 - Huấn luyện lại model Whisper. Việc "học" vẫn chỉ qua sửa từ + gợi ý prompt như v11.
 - Adahub CRM.
