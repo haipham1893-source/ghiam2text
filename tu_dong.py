@@ -3,7 +3,7 @@
 Chế độ tự động của GhiAm2Text (đặc tả: docs/TECH-SPEC.md).
 
 Luồng một cuộc gọi:
-  robot UCall xuất Excel -> "Mới" -> máy nhận nghe (Whisper) -> "Đã nghe"
+  robot UCall đọc bảng báo cáo -> "Mới" -> máy nhận nghe (Whisper) -> "Đã nghe"
   -> máy nhận chấm (Claude, theo lô) -> "Chờ đẩy" hoặc "Chờ nghe" (sếp nghe lại)
   -> ghi Google Sheet CRM -> "Đã đẩy".
 
@@ -38,7 +38,7 @@ S_ERR_PUSH = "Lỗi đẩy"
 ALL_STATES = [S_NEW, S_HEARING, S_HEARD, S_SCORING, S_PUSH, S_REVIEW, S_DONE, S_ERR_DL, S_ERR_CL, S_ERR_PUSH]
 
 LOCK_STALE = 20 * 60          # khóa quá 20 phút coi như máy kia đã tắt
-ROBOT_EVERY = 30 * 60         # robot xuất Excel mỗi 30 phút
+ROBOT_EVERY = 30 * 60         # robot đọc bảng UCall mỗi 30 phút
 EVAL_BATCH = 20               # Claude chấm tối đa 20 cuộc / lượt
 EVAL_WAIT = 10 * 60           # hoặc khi cuộc đã nghe chờ quá 10 phút
 MAX_TRIES = 5                 # lỗi tải / Claude / đẩy: thử lại tối đa 5 lần
@@ -230,7 +230,7 @@ class Engine:
     hooks (do ghiam2text.py gắn):
       hear(call, campaign) -> {"heard": {bước: {"text", "flag"}}} hoặc {"filtered": "lý do"}
       score(calls, campaign) -> {call_id: {"score": 0..3, "reason", "guess": {bước: câu}, "unsure": bool}}
-      robot(campaign) -> list cuộc (dạng parse_ucall_excel)
+      robot(campaign, moc) -> (list cuộc dạng parse_ucall_excel, mốc mới)
       log(msg)
     """
 
@@ -329,28 +329,43 @@ class Engine:
 
     def run_robot(self):
         v, ver = self.kv.get("robot") or ({}, 0)
-        v = v or {}
-        won, nv = self.store.kv_put("robot", {"by": self.me, "at": self.clock(),
-                                              "last_ok": v.get("last_ok", 0)}, ver)
+        v = dict(v or {})
+        mocs = dict(v.get("moc") or {})
+        mine = {"by": self.me, "at": self.clock(), "last_ok": v.get("last_ok", 0), "moc": mocs}
+        won, nv = self.store.kv_put("robot", mine, ver)
         if not won:
             return False
-        self.kv["robot"] = ({"by": self.me, "at": self.clock(), "last_ok": v.get("last_ok", 0)}, nv)
+        self.kv["robot"] = (mine, nv)
         total_new = 0
         ok_all = True
         for cid, camp in self.active_campaigns().items():
             if self.stop.is_set():
                 break
-            self.set_state(f"Robot UCall · đang xuất {camp.get('name') or cid}")
+            self.set_state(f"Robot UCall · đang đọc {camp.get('name') or cid}")
             try:
-                calls = self.h["robot"](camp)
+                calls, moc = self.h["robot"](camp, mocs.get(cid))
             except Exception as e:
                 ok_all = False
                 self.log(f"Robot UCall lỗi ở chiến dịch {camp.get('name') or cid}: {e}")
                 continue
             total_new += self.ingest(cid, calls)
-        if ok_all:
+            if moc:
+                mocs[cid] = moc
+            # lưu mốc ngay sau mỗi chiến dịch để máy kia không đọc lại
+            mine = {"by": self.me, "at": self.clock(), "last_ok": mine["last_ok"], "moc": mocs}
             try:
-                self.store.kv_put("robot", {"by": self.me, "at": self.clock(), "last_ok": self.clock()}, nv)
+                won, nv2 = self.store.kv_put("robot", mine, nv)
+                if won:
+                    nv = nv2
+                    self.kv["robot"] = (mine, nv)
+            except Exception:
+                pass
+        if ok_all:
+            mine = {"by": self.me, "at": self.clock(), "last_ok": self.clock(), "moc": mocs}
+            try:
+                won, nv2 = self.store.kv_put("robot", mine, nv)
+                if won:
+                    self.kv["robot"] = (mine, nv2)
             except Exception:
                 pass
         self.log(f"Robot UCall xong: {total_new} cuộc mới.")

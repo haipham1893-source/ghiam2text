@@ -2004,34 +2004,36 @@ class AutoHooks:
         out = ask_claude(system, tu_dong.build_score_input(calls), camp.get("model") or "sonnet")
         return tu_dong.parse_score_output(out)
 
-    def robot(self, camp):
+    def robot(self, camp, moc=None):
         import tu_dong
         import robot_ucall
         url = (camp.get("report_url") or "").strip()
         if not url:
             raise RuntimeError("chiến dịch chưa có link trang báo cáo UCall")
-        out = tempfile.mkdtemp(prefix="ghiam_robot_")
+        quality = "REPLY" if camp.get("only_reply", True) else ""
         try:
-            try:
-                path = robot_ucall.export_report(url, ROBOT_PROFILE, out, self.log_fn)
-            except Exception as e:
-                path = self.robot_self_fix(url, out, e)
-            return tu_dong.parse_ucall_excel(path, camp.get("id") or "")
-        finally:
-            shutil.rmtree(out, ignore_errors=True)
+            rows, newest = robot_ucall.pull_leads(url, ROBOT_PROFILE, ROBOT_FAIL_DIR, moc, quality, self.log_fn)
+        except Exception as e:
+            rows, newest = self.robot_self_fix(url, moc, quality, e)
+        calls = []
+        for r in rows:
+            c = robot_ucall.row_to_call(r)
+            c["phone"] = tu_dong.norm_phone(c["phone"])
+            if not c["phone"] or (not c["steps"] and not c["full_url"]):
+                continue
+            c["call_id"] = tu_dong.make_call_id(camp.get("id") or "", c["phone"], c["called_at"])
+            calls.append(c)
+        return calls, newest
 
-    def robot_self_fix(self, url, out, err):
+    def robot_self_fix(self, url, moc, quality, err):
         """Robot lỗi: nhờ Claude sửa robot_ucall.py, chạy thử; được thì giữ, không thì khôi phục."""
         import importlib
         import robot_ucall
-        os.makedirs(ROBOT_FAIL_DIR, exist_ok=True)
-        for n in ("loi.png", "loi.html", "loi_url.txt"):
-            if os.path.exists(os.path.join(out, n)):
-                shutil.copy2(os.path.join(out, n), os.path.join(ROBOT_FAIL_DIR, n))
         if "Chưa lưu tài khoản" in str(err):
             raise err
         self.log_fn(f"Robot UCall lỗi ({err}). Đang nhờ Claude sửa robot...")
-        fixed, summary = robot_ucall.tu_sua_bang_claude(APP_DIR, out, err, find_claude, _claude_cmd, self.log_fn)
+        fixed, summary = robot_ucall.tu_sua_bang_claude(APP_DIR, ROBOT_FAIL_DIR, err, find_claude, _claude_cmd,
+                                                        self.log_fn)
         target = os.path.join(code_dir(), "robot_ucall.py")
         bak = target + ".truoc_khi_sua"
         if os.path.exists(target):
@@ -2039,14 +2041,14 @@ class AutoHooks:
         shutil.copy2(fixed, target)
         importlib.reload(robot_ucall)
         try:
-            path = robot_ucall.export_report(url, ROBOT_PROFILE, out, self.log_fn)
+            res = robot_ucall.pull_leads(url, ROBOT_PROFILE, ROBOT_FAIL_DIR, moc, quality, self.log_fn)
         except Exception as e2:
             if os.path.exists(bak):
                 shutil.copy2(bak, target)
                 importlib.reload(robot_ucall)
             raise RuntimeError(f"Claude sửa robot chưa được, đã quay lại bản cũ. Lỗi: {e2}")
         self.log_fn(f"✓ Claude đã sửa robot UCall: {summary}")
-        return path
+        return res
 
 
 def start_auto_engine(log, state=None, claude_error=None):

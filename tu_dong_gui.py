@@ -282,7 +282,7 @@ def build(G, ui):
             fields[key] = e
         row("Tên chiến dịch", "name")
         row("Link trang báo cáo chiến dịch trên UCall", "report_url",
-            "Mở chiến dịch trên app.ucall.vn tới trang có nút Xuất Excel, chép link trên thanh địa chỉ dán vào đây.")
+            "Mở chiến dịch trên app.ucall.vn, vào Báo cáo › Chi tiết, chép link trên thanh địa chỉ (…/report/detail) dán vào đây.")
         row("Link Google Sheet CRM", "sheet_link", "Dán link file Google Sheet (docs.google.com/spreadsheets/...).")
         if c.get("sheet_id"):
             fields["sheet_link"].insert(0, f"https://docs.google.com/spreadsheets/d/{c['sheet_id']}")
@@ -308,6 +308,9 @@ def build(G, ui):
         md.set(c.get("model") or "sonnet")
         ctk.CTkLabel(fr, text="Model Claude", font=F(12, "bold"), anchor="w").pack(fill="x", padx=6, pady=(8, 0))
         md.pack(fill="x", padx=6, pady=2)
+        rp = tk.BooleanVar(value=c.get("only_reply", True))
+        ctk.CTkSwitch(fr, text="Chỉ lấy cuộc \"Có phản hồi bot\"", variable=rp, font=F(12)).pack(anchor="w", padx=6,
+                                                                                               pady=(10, 0))
         en = tk.BooleanVar(value=c.get("enabled", True))
         ctk.CTkSwitch(fr, text="Đang theo dõi chiến dịch này", variable=en, font=F(12)).pack(anchor="w", padx=6,
                                                                                              pady=10)
@@ -339,7 +342,8 @@ def build(G, ui):
                         campaign_code=fields["campaign_code"].get().strip(),
                         campaign_label=fields["campaign_label"].get().strip(), min_call_sec=num("min_call_sec"),
                         min_answers=num("min_answers"), script=script, script_text=stext,
-                        prompt=pr.get("1.0", "end").strip(), model=md.get(), enabled=bool(en.get()))
+                        prompt=pr.get("1.0", "end").strip(), model=md.get(), enabled=bool(en.get()),
+                        only_reply=bool(rp.get()))
             data.pop("sheet_link", None)
             save_campaign(new_id, data, close)
         ctk.CTkButton(bar, text="💾  Lưu", width=120, height=36, font=F(13, "bold"), command=save).pack(side="right")

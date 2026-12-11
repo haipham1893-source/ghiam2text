@@ -29,6 +29,7 @@ SELECTORS = {
     # https://app.ucall.vn/dashboard/<công ty>/campaigns/call_v3/<id chiến dịch>/report/detail
     # Tab "Chi tiết", nút "Xuất báo cáo" góc phải trên bảng; bộ lọc trên trang (vd "Có phản hồi bot")
     # có thể ảnh hưởng file xuất.
+    # (11/12: không xuất Excel nữa — UCall gửi báo cáo qua email. Robot đọc thẳng bảng, xem pull_leads.)
     "export_button": ["role=button[name=/Xuất báo cáo/i]", "text=/^\\s*Xuất báo cáo\\s*$/",
                       "role=button[name=/Xuất|Export|Tải xuống|Download/i]"],
     "export_confirm": ["role=button[name=/^(Xuất|Đồng ý|OK|Tải xuống|Xác nhận)$/i]"],
@@ -98,34 +99,113 @@ def ensure_login(page, log=print):
     page.wait_for_url(lambda u: "/login" not in u, timeout=30000)
 
 
-def export_report(report_url, profile_dir, out_dir, log=print, headless=True):
-    """Mở trang báo cáo, bấm Xuất, chờ tải file .xlsx về out_dir. Trả về đường dẫn file."""
+REPORT_API_MARK = "customer_report/advance_filter"   # yêu cầu trang báo cáo tự gửi để vẽ bảng
+PAGE_SIZE = 500                                      # UCall cho tối đa 500 dòng/lượt
+OVERLAP_SEC = 120                                    # đọc lùi 2 phút qua mốc, trùng thì bỏ qua
+
+
+def _iso(s):
+    from datetime import datetime
+    return datetime.fromisoformat(str(s).replace("Z", "+00:00").split("+")[0])
+
+
+def pull_leads(report_url, profile_dir, fail_dir, moc=None, quality="REPLY", log=print, headless=True):
+    """Lấy các cuộc mới trên bảng Chi tiết của trang báo cáo chiến dịch (không xuất Excel).
+
+    Mở trang bằng phiên đăng nhập đã lưu, bắt yêu cầu advance_filter mà trang tự gửi, rồi
+    gửi lại yêu cầu đó (cùng phiên) với cỡ trang 500. Bảng xếp "Bắt đầu lúc" mới nhất trước,
+    nên đọc từ trang 1 và dừng khi gặp dòng cũ hơn (moc - 2 phút).
+    Trả về (danh sách dòng gốc UCall, mốc mới = start_at lớn nhất hoặc moc cũ).
+    """
     pw, ctx = open_browser(profile_dir, headless)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     try:
-        page.goto(report_url, wait_until="networkidle", timeout=60000)
+        def capture():
+            with page.expect_request(lambda q: REPORT_API_MARK in q.url, timeout=60000) as rq:
+                page.goto(report_url, timeout=60000)
+            return rq.value
+        try:
+            req = capture()
+        except Exception:
+            if "/login" not in page.url:
+                raise
+            ensure_login(page, log)
+            req = capture()
         if "/login" in page.url:
             ensure_login(page, log)
-            page.goto(report_url, wait_until="networkidle", timeout=60000)
-        btn = _find(page, "export_button", timeout=20000)
-        with page.expect_download(timeout=120000) as dl_info:
-            btn.click()
-            try:
-                _find(page, "export_confirm", timeout=4000).click()
-            except Exception:
-                pass
-        dl = dl_info.value
-        dest = os.path.join(out_dir, dl.suggested_filename or f"ucall_{int(time.time())}.xlsx")
-        dl.save_as(dest)
-        return dest
+            req = capture()
+        headers = {k: v for k, v in req.all_headers().items()
+                   if not k.startswith(":") and k.lower() not in ("content-length", "host", "cookie")}
+        api = req.url.split("?")[0]
+        body = req.post_data or ('{"filter_groups":{"object":"callcampaigncustomer",'
+                                 '"filter_type":"AND","groups":[]}}')
+        cut = None
+        if moc:
+            from datetime import timedelta
+            cut = _iso(moc) - timedelta(seconds=OVERLAP_SEC)
+        rows, page_no, newest = [], 1, moc
+        while True:
+            q = f"page={page_no}&size={PAGE_SIZE}&quality={quality or ''}&employee__id=&labels__id=&intents="
+            resp = ctx.request.post(api + "?" + q, headers=headers, data=body, timeout=120000)
+            if not resp.ok:
+                raise RuntimeError(f"UCall trả lỗi {resp.status}: {resp.text()[:200]}")
+            data = resp.json()
+            results = data.get("results") or []
+            stop = False
+            for r in results:
+                st = r.get("start_at")
+                if not st:
+                    continue
+                if cut and _iso(st) < cut:
+                    stop = True
+                    break
+                rows.append(r)
+                if not newest or _iso(st) > _iso(newest):
+                    newest = st
+            if stop or not results or page_no >= int(data.get("page_count") or 1):
+                break
+            page_no += 1
+        log(f"Robot UCall: {len(rows)} dòng từ mốc {moc or '(đầu)'}, đọc {page_no} trang.")
+        return rows, newest
     except Exception:
-        save_failure(page, out_dir)
+        os.makedirs(fail_dir, exist_ok=True)
+        save_failure(page, fail_dir)
         raise
     finally:
         try:
             ctx.close()
         finally:
             pw.stop()
+
+
+def row_to_call(r):
+    """Dòng gốc UCall -> dict cuộc gọi cho tu_dong (chưa có call_id)."""
+    steps = []
+    for b in (r.get("call_results") or {}).values():
+        if not isinstance(b, dict):
+            continue
+        url = ""
+        for k in AUDIO_KEYS:
+            v = b.get(k)
+            if isinstance(v, str) and v.startswith("http"):
+                url = v
+                break
+        if url:
+            steps.append({"name": str(b.get("name") or "").strip() or "Bước", "url": url})
+    try:
+        dur = float(r.get("duration") or 0)
+    except Exception:
+        dur = 0.0
+    name = str(r.get("contact_name") or "").strip()
+    if name == "-":
+        name = ""
+    return {"ucall_id": r.get("id"), "phone": r.get("phone_number") or "", "name": name,
+            "called_at": r.get("start_at") or "", "duration": dur,
+            "full_url": r.get("record") or "", "steps": steps}
+
+
+# Tên trường chứa link ghi âm từng bước trong call_results (xem dữ liệu gốc khi UCall đổi)
+AUDIO_KEYS = ("record", "audio", "audio_url", "record_url", "file", "url", "link")
 
 
 def save_failure(page, out_dir):

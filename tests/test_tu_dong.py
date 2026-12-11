@@ -68,7 +68,7 @@ def hooks(heard_log, flag_phone=None):
     def score(calls, camp):
         return {c["call_id"]: {"score": 2, "reason": "hỏi giá", "guess": {"Trả lời 1": "giá bao nhiêu em"}}
                 for c in calls}
-    return {"hear": hear, "score": score, "robot": lambda camp: make_calls(5), "log": lambda m: None}
+    return {"hear": hear, "score": score, "robot": lambda camp, moc: (make_calls(5), "2026-12-11T10:00:00"), "log": lambda m: None}
 
 
 def setup_store():
