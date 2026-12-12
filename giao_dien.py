@@ -90,6 +90,8 @@ def status_label(r):
     d = r.get("data") or {}
     if r["status"] == T.S_DONE and d.get("skipped"):
         return "Bỏ (không đẩy)"
+    if r["status"] == T.S_DONE and d.get("score") == 0 and d.get("pushed_at") and not d.get("manual"):
+        return "Đẩy nhầm 0đ (bản cũ)"
     return r["status"]
 
 
@@ -1047,12 +1049,23 @@ def build(G, ui):
     s_ent.pack(fill="x", padx=12, pady=(2, 2))
     s_ent.bind("<KeyRelease>", lambda _e: root.after(300, draw_detail_list))
     selbar = ctk.CTkFrame(d_list, fg_color=("#F5F3FF", "#2E1065"), corner_radius=8)
-    sel_lbl = ctk.CTkLabel(selbar, text="", font=F(12, "bold"), text_color=("#5B21B6", "#DDD6FE"))
+    sb1 = ctk.CTkFrame(selbar, fg_color="transparent")
+    sb1.pack(fill="x")
+    sb2 = ctk.CTkFrame(selbar, fg_color="transparent")
+    sb2.pack(fill="x")
+    sel_lbl = ctk.CTkLabel(sb1, text="", font=F(12, "bold"), text_color=("#5B21B6", "#DDD6FE"))
     sel_lbl.pack(side="left", padx=10, pady=4)
+    ctk.CTkLabel(sb1, text="đặt điểm luôn, không cần nghe:", font=F(12), text_color=("#5B21B6", "#DDD6FE")).pack(
+        side="left")
+    for sc_, col in ((0, "#94A3B8"), (1, "#F59E0B"), (2, "#3B82F6"), (3, "#DC2626")):
+        ctk.CTkButton(sb1, text=f"{sc_} điểm" + (" (bỏ)" if sc_ == 0 else ""), height=28, width=70,
+                      font=F(11, "bold"), fg_color=col,
+                      command=lambda a=f"score{sc_}": do_action(a, selected_rows())).pack(side="left", padx=3, pady=4)
+    ctk.CTkLabel(sb2, text="hoặc:", font=F(12), text_color=("#5B21B6", "#DDD6FE")).pack(side="left", padx=(10, 4))
     for act, col in (("rescore", "#7C3AED"), ("review", "#F59E0B"), ("repush", "#16A34A"), ("retry", "#475569"),
                      ("rehear", "#475569")):
-        ctk.CTkButton(selbar, text=T.ACTIONS[act], height=28, width=10, font=F(11, "bold"), fg_color=col,
-                      command=lambda a=act: do_action(a, selected_rows())).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(sb2, text=T.ACTIONS[act], height=28, width=10, font=F(11, "bold"), fg_color=col,
+                      command=lambda a=act: do_action(a, selected_rows())).pack(side="left", padx=3, pady=(0, 4))
     dbox = tk.Frame(d_list, bd=0, highlightthickness=0)
     dbox.pack(fill="both", expand=True, padx=12, pady=(4, 12))
     dtree = ttk.Treeview(dbox, columns=("cust", "time", "ans", "score", "reason", "status"), show="headings",
@@ -1206,6 +1219,8 @@ def build(G, ui):
             if s_[0] != panel_st["cid"]:
                 draw_panel(d_rows[s_[0]])
     dtree.bind("<<TreeviewSelect>>", on_dselect)
+    dtree.bind("<Control-a>", lambda _e: (dtree.selection_set(dtree.get_children()), "break")[1])
+    dtree.bind("<Control-A>", lambda _e: (dtree.selection_set(dtree.get_children()), "break")[1])
 
     def do_action(action, rows, confirm=True):
         if not rows:
@@ -1306,6 +1321,8 @@ def build(G, ui):
         info = []
         if d.get("score") is not None:
             info.append(f"Điểm Claude: {d['score']} · {d.get('reason', '')}")
+        if d.get("hold_reason"):
+            info.append(f"Giữ chờ nghe: {d['hold_reason']}")
         if d.get("skipped"):
             info.append(f"Bỏ, không đẩy: {d['skipped']}")
         if d.get("error"):
@@ -1352,6 +1369,21 @@ def build(G, ui):
                       hover_color="#15803D", command=save).pack(side="left", fill="x", expand=True)
         ctk.CTkButton(bb, text="🤖 Chấm lại", height=34, width=90, font=F(12, "bold"), fg_color="#7C3AED",
                       command=lambda: do_action("rescore", [r], confirm=False)).pack(side="left", padx=(6, 0))
+        qb = ctk.CTkFrame(box, fg_color="transparent")
+        qb.pack(fill="x", padx=6, pady=(0, 6))
+        ctk.CTkLabel(qb, text="Không cần nghe, đặt điểm luôn:", font=F(11), text_color=MUTED).pack(anchor="w")
+        qrow = ctk.CTkFrame(qb, fg_color="transparent")
+        qrow.pack(fill="x")
+
+        def quick(sc_):
+            nxt = next_review(r["call_id"])
+            view["focus"] = nxt
+            panel_st.update(cid=None, dirty=False)
+            do_action(f"score{sc_}", [r], confirm=False)
+        for sc_, col in ((0, "#94A3B8"), (1, "#F59E0B"), (2, "#3B82F6"), (3, "#DC2626")):
+            ctk.CTkButton(qrow, text=f"{sc_} điểm" + (" (bỏ)" if sc_ == 0 else ""), height=30, width=10,
+                          font=F(11, "bold"), fg_color=col, command=lambda v=sc_: quick(v)).pack(
+                side="left", fill="x", expand=True, padx=(0 if sc_ == 0 else 4, 0))
         if call_flags(r)["err"]:
             ctk.CTkButton(box, text="↻ Thử lại ngay", height=30, font=F(12), fg_color="#475569",
                           command=lambda: do_action("retry", [r], confirm=False)).pack(fill="x", padx=6)

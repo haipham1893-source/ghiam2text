@@ -188,6 +188,7 @@ def test_row_to_call_ucall_json():
 
 def test_rules_score_zero_not_pushed_and_custom_rules():
     fake = setup_store()
+    fake.kv["rules"] = (json.dumps({"zero_long_pct": 0}), 1)
     log = []
     h = hooks(log)
     h["score"] = lambda calls, camp: {c["call_id"]: {"score": int(c["call_id"][-1]) % 4, "reason": "x"} for c in calls}
@@ -200,7 +201,7 @@ def test_rules_score_zero_not_pushed_and_custom_rules():
     assert (json.loads(d0) if isinstance(d0, str) else d0)["skipped"]
     # quy tắc chung: chỉ đẩy điểm 3, không ghi lời khách
     fake2 = setup_store()
-    fake2.kv["rules"] = (json.dumps({"push_scores": [3], "write_answers": False}), 1)
+    fake2.kv["rules"] = (json.dumps({"push_scores": [3], "write_answers": False, "zero_long_pct": 0}), 1)
     b = T.Engine(T.Store(fake2), "B", h)
     drain([b])
     assert set(fake2.sheet) == {"84900000003"} and "Ten" not in fake2.sheet["84900000003"]
@@ -265,3 +266,24 @@ def test_delete_campaign():
     assert T.purge_deleted_campaigns(st, now=T.parse_iso("2026-12-12T00:00:00Z")) == ["a"]
     assert "a" not in st.kv()["campaigns"][0] and len(fake.calls) == 1
     assert T.delete_campaign(st, "b", True) == 1 and not fake.calls
+
+
+def test_zero_long_call_held_for_review_and_bulk_score():
+    fake = setup_store()
+    log = []
+    h = hooks(log)
+    h["score"] = lambda calls, camp: {c["call_id"]: {"score": 0, "reason": "x"} for c in calls}
+    a = T.Engine(T.Store(fake), "A", h)
+    drain([a])
+    st = {k: r["status"] for k, r in fake.calls.items()}
+    # mọi cuộc dài bằng nhau (= 100% cuộc dài nhất) nên 0 điểm vẫn vào hàng chờ nghe
+    assert set(st.values()) == {T.S_REVIEW}
+    d = fake.calls["id0"]["data"]
+    assert "0 điểm nhưng gọi" in (json.loads(d) if isinstance(d, str) else d)["hold_reason"]
+    store = T.Store(fake)
+    rows = [r for r in store.calls("0000")[0] if r["call_id"] in ("id1", "id2")]
+    assert T.act_on_calls(store, rows[:1], "score0")[0] == 1
+    assert T.act_on_calls(store, rows[1:], "score2")[0] == 1
+    drain([a])
+    assert fake.calls["id1"]["status"] == T.S_DONE and "84900000001" not in fake.sheet
+    assert fake.calls["id2"]["status"] == T.S_DONE and fake.sheet["84900000002"]["ChatLuongKhach"] in (2, "2")

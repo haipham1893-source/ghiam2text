@@ -56,12 +56,15 @@ DEFAULT_RULES = {
     "min_answers": 0,             # bỏ khách trả lời ít hơn N câu (0 = không bỏ)
     "only_reply": True,           # robot chỉ lấy cuộc "Có phản hồi bot"
     "write_answers": True,        # ghi lời khách vào cột Ten (tắt = chỉ ghi điểm)
+    "zero_long_pct": 80,          # cuộc 0 điểm dài >= N% cuộc dài nhất của chiến dịch -> chờ sếp nghe (0 = tắt)
 }
 RULE_LABELS = [
     ("push_scores", "Điểm được đẩy lên Sheet", "scores"),
     ("urgent_scores", "Điểm đẩy ngay kể cả đang chờ nghe", "scores"),
     ("hold_flags", "Giữ lại chờ sếp nghe khi máy nghe nghi bịa / không chắc", "bool"),
     ("hold_unsure", "Giữ lại chờ sếp nghe khi Claude không chắc", "bool"),
+    ("zero_long_pct", "Cuộc 0 điểm nhưng dài ≥ N% cuộc dài nhất của chiến dịch thì chờ sếp nghe (%, 0 = tắt)",
+     "int"),
     ("min_call_sec", "Bỏ cuộc gọi ngắn hơn (giây, 0 = không bỏ)", "int"),
     ("min_answers", "Bỏ khách trả lời ít hơn (câu, 0 = không bỏ)", "int"),
     ("only_reply", "Robot chỉ lấy cuộc \"Có phản hồi bot\"", "bool"),
@@ -124,6 +127,10 @@ ACTIONS = {
     "retry": "Thử lại ngay",
     "repush": "Đẩy lại lên Sheet",
     "review": "Đưa vào Nghe lại",
+    "score0": "Đặt 0 điểm (bỏ)",
+    "score1": "Đặt 1 điểm",
+    "score2": "Đặt 2 điểm",
+    "score3": "Đặt 3 điểm",
 }
 _CLEAR_SCORE = ("score", "reason", "guess", "skipped", "need_review", "pushed_at", "error")
 
@@ -197,6 +204,12 @@ def act_on_calls(store, rows, action):
             d["need_review"] = True
             d.pop("reviewed", None)
             new = S_REVIEW
+        elif action.startswith("score") and action[5:] in ("0", "1", "2", "3"):
+            sc = int(action[5:])
+            for k in ("skipped", "error", "need_review", "hold_reason", "filtered"):
+                d.pop(k, None)
+            d.update(score=sc, reason=f"Sếp đặt {sc} điểm", reviewed=True, manual=True)
+            new = S_PUSH                 # bộ chạy tự bỏ nếu quy tắc không đẩy điểm này
         else:
             raise ValueError(action)
         d.update(tries=0, retry_at=0)
@@ -463,11 +476,19 @@ class Engine:
         return {k: c for k, c in self.campaigns().items() if c.get("enabled", True)}
 
     def refresh(self, full=False):
-        rows, now = self.store.calls(None if full else self.since)
+        first = not getattr(self, "_seen_all", False)
+        rows, now = self.store.calls("0000" if first else (None if full else self.since))
+        self._seen_all = True
         with self.lock:
             if full:
                 self.cache = {}
+            md = self.__dict__.setdefault("max_dur", {})
             for r in rows:
+                dur = float((r.get("data") or {}).get("duration") or 0)
+                if dur > md.get(r["campaign_id"], 0):
+                    md[r["campaign_id"]] = dur
+                if first and r["status"] == S_DONE:
+                    continue
                 self.cache[r["call_id"]] = r
             for k in [k for k, r in self.cache.items() if r["status"] == S_DONE
                       and self.clock() - parse_iso(r.get("updated_at", "")) > 86400]:
@@ -641,6 +662,13 @@ class Engine:
             self._save(cur, S_HEARD, heard=res.get("heard") or {}, tries=0, retry_at=0)
         return True
 
+    def longest_call(self, cid):
+        """Cuộc dài nhất của chiến dịch (giây), tính trên mọi cuộc máy này từng thấy."""
+        with self.lock:
+            cur = max((float((r.get("data") or {}).get("duration") or 0) for r in self.cache.values()
+                       if r["campaign_id"] == cid), default=0.0)
+            return max(cur, self.__dict__.get("max_dur", {}).get(cid, 0.0))
+
     # ---- chấm
     def do_score(self, rows):
         camp = self.campaigns().get(rows[0]["campaign_id"]) or {}
@@ -674,12 +702,21 @@ class Engine:
             hold = ((rl["hold_unsure"] and got.get("unsure")) or
                     (rl["hold_flags"] and any((v or {}).get("flag") in HOLD_FLAGS
                                               for k, v in heard.items() if k not in fixed)))
+            reason_hold = ""
+            pct = int(rl.get("zero_long_pct") or 0)
+            if not hold and score == 0 and pct > 0:
+                dur = float(cur["data"].get("duration") or 0)
+                longest = self.longest_call(cur["campaign_id"])
+                if longest > 0 and dur >= longest * pct / 100:
+                    hold, reason_hold = True, f"0 điểm nhưng gọi {int(dur)}s (≥{pct}% cuộc dài nhất {int(longest)}s)"
             if cur["data"].get("reviewed"):
                 hold = False               # sếp đã nghe rồi thì không giữ nữa
             status = S_REVIEW if hold and score not in rl["urgent_scores"] else S_PUSH
             extra = {}
             if status == S_PUSH and score not in rl["push_scores"]:
                 status, extra = S_DONE, {"skipped": f"{score} điểm, quy tắc không đẩy"}
+            if reason_hold and status == S_REVIEW:
+                extra["hold_reason"] = reason_hold
             self._save(cur, status, score=score, reason=got.get("reason", ""), guess=got.get("guess") or {},
                        need_review=bool(hold), tries=0, retry_at=0, **extra)
         return True
