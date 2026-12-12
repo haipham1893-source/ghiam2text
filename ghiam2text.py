@@ -1843,7 +1843,7 @@ class ReviewBook:
 
 # ----------------------------------------------------------------- Giao diện mới
 # ----------------------------------------------------------------- Chế độ tự động (robot UCall → Sheet CRM)
-APP_VERSION = "13.5"
+APP_VERSION = "13.6"
 AUTO_FILE = os.path.join(SCRIPT_DIR, "_tu_dong.json")       # bật/tắt tự động trên máy này
 ROBOT_PROFILE = os.path.join(APP_DIR, "robot_profile")       # trình duyệt riêng của robot (giữ phiên đăng nhập)
 ROBOT_FAIL_DIR = os.path.join(APP_DIR, "robot_loi")
@@ -1957,7 +1957,8 @@ class AutoHooks:
     def __init__(self, log, state=None, claude_error=None, mode=DEFAULT_MODE):
         self.log_fn, self.mode = log, mode
         self.model = None
-        self.d = {"hear": self.hear, "score": self.score, "robot": self.robot, "log": log}
+        self.d = {"hear": self.hear, "score": self.score, "robot": self.robot, "log": log,
+                  "learn_rules": self.learn_rules}
         if state:
             self.d["state"] = state
         if claude_error:
@@ -2002,9 +2003,24 @@ class AutoHooks:
         import tu_dong
         name = campaign_script(camp)
         qs = {k: v[0] for k, v in read_script(script_path(name))[1].items()} if name else {}
-        system = tu_dong.build_score_system(dict(camp, questions=qs), learned_pairs())
+        examples, ref = None, {}
+        try:
+            kv = auto_store().kv()
+            learn = (kv.get(tu_dong.LEARN_KEY) or ({}, 0))[0] or {}
+            rules = [r for r in ((kv.get(tu_dong.RULES_KEY) or ({}, 0))[0] or {}).get("rules", []) if r.get("on", True)]
+            text, score = tu_dong.pick_examples(learn, calls[0]["campaign_id"], learned_pairs())
+            if text or score or rules:
+                examples, ref = tu_dong.example_lines(text, score, rules)
+        except Exception as e:
+            self.d["log"](f"Không đọc được mẫu học, chấm như cũ: {e}")
+        system = tu_dong.build_score_system(dict(camp, questions=qs), learned_pairs(), examples)
         out = ask_claude(system, tu_dong.build_score_input(calls), camp.get("model") or "sonnet")
-        return tu_dong.parse_score_output(out)
+        res = tu_dong.parse_score_output(out)
+        res["__ref__"] = ref
+        return res
+
+    def learn_rules(self, prompt):
+        return ask_claude("Bạn rút quy luật từ dữ liệu, trả lời bằng JSON.", prompt, "sonnet")
 
     def robot(self, camp, moc=None):
         import tu_dong
@@ -2230,13 +2246,13 @@ def gui():
     NAV_OF = {"detail": "jobs", "run": "jobs", "auto": "settings", "script": "settings", "eval": "settings",
               "fix": "settings"}
     for key, label in (("overview", "📊   Tổng quan"), ("jobs", "🗂   Công việc"), ("review", "🎧   Nghe lại"),
-                       ("settings", "⚙   Cài đặt")):
+                       ("learn", "📈   Học từ sếp"), ("settings", "⚙   Cài đặt")):
         b = ctk.CTkButton(side, text=label, anchor="w", font=F(14), height=42, corner_radius=10,
                           fg_color="transparent", hover_color="#1E293B", text_color="white",
                           command=lambda k=key: nav_click(k))
         b.pack(fill="x", padx=12, pady=3)
         nav_btns[key] = b
-    for key in ("overview", "jobs", "detail", "settings", "auto", "run", "review", "script", "eval", "fix"):
+    for key in ("overview", "jobs", "detail", "learn", "settings", "auto", "run", "review", "script", "eval", "fix"):
         pages[key] = ctk.CTkFrame(main, fg_color="transparent", corner_radius=0)
 
     def nav_click(k):

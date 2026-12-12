@@ -435,7 +435,10 @@ def build(G, ui):
                        camps_all=(kv.get("campaigns") or ({}, 0))[0] or {},
                        crm=norm_crm((kv.get("crm_files") or ({}, 0))[0]),
                        robot=(kv.get("robot") or ({}, 0))[0] or {},
-                       rules=(kv.get("rules") or ({}, 0))[0] or {})
+                       rules=(kv.get("rules") or ({}, 0))[0] or {},
+                       learn=(kv.get(T.LEARN_KEY) or ({}, 0))[0] or {},
+                       learn_log=(kv.get(T.LOG_KEY) or ({}, 0))[0] or {},
+                       learn_rules=(kv.get(T.RULES_KEY) or ({}, 0))[0] or {})
             redraw()
             if done:
                 done()
@@ -1505,10 +1508,18 @@ def build(G, ui):
             row = {"call_id": r["call_id"], "campaign_id": r["campaign_id"], "status": T.S_HEARD, "lock_by": "",
                    "lock_at": "", "data": dd}
 
+            typed = {n for n, (e, heard_text) in entries.items() if e.get().strip()}
+            samples = T.text_samples(r, fixes, typed)
+
             def work():
-                won, ver = G.auto_store().put(row, r["version"])
+                store = G.auto_store()
+                won, ver = store.put(row, r["version"])
                 if not won:
                     raise RuntimeError("Cuộc này vừa đổi ở máy kia, sếp bấm lại sau vài giây.")
+                try:
+                    T.add_samples(store, samples)
+                except Exception as e_:
+                    q.put(("log", f"Không ghi được mẫu học: {e_}"))
                 return ver
 
             def ok(_v):
@@ -1615,6 +1626,303 @@ def build(G, ui):
                          (f"Đồng bộ n8n ✓ {int(time.time() - hub['at'])} giây trước" if hub["at"] else "Đang đọc..."))
 
     # ================================================= Vẽ lại / hẹn giờ
+    # ================================================= Trang HỌC TỪ SẾP
+    pg_l = pages["learn"]
+    lh = ctk.CTkFrame(pg_l, fg_color="transparent")
+    lh.pack(fill="x", padx=28, pady=(22, 6))
+    lbox = ctk.CTkFrame(lh, fg_color="transparent")
+    lbox.pack(side="left", fill="x", expand=True)
+    ctk.CTkLabel(lbox, text="Học từ sếp", font=F(24, "bold"), anchor="w").pack(fill="x")
+    ctk.CTkLabel(lbox, text="Mỗi câu sếp sửa và mỗi lần sếp đổi điểm là một mẫu cho Claude học. Độ chính xác so phần "
+                            "Claude làm TRƯỚC khi sếp nghe với kết quả sếp chốt.", font=F(13), text_color=MUTED,
+                 anchor="w", justify="left", wraplength=760).pack(fill="x")
+    l_period = tk.StringVar(value="30 ngày")
+    ctk.CTkSegmentedButton(lh, values=["7 ngày", "30 ngày", "Tất cả"], variable=l_period, font=F(12),
+                           command=lambda _v: draw_learn()).pack(side="right")
+    l_camp = tk.StringVar(value="Mọi chiến dịch")
+    l_camp_menu = ctk.CTkOptionMenu(lh, variable=l_camp, values=["Mọi chiến dịch"], width=200, font=F(12),
+                                    command=lambda _v: draw_learn())
+    l_camp_menu.pack(side="right", padx=10)
+    l_scroll = ctk.CTkScrollableFrame(pg_l, fg_color="transparent")
+    l_scroll.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+    lk_row = ctk.CTkFrame(l_scroll, fg_color="transparent")
+    lk_row.pack(fill="x", padx=8, pady=(4, 8))
+    lk_row.grid_columnconfigure(tuple(range(5)), weight=1, uniform="k")
+    l_kpis = []
+    for i in range(5):
+        kc = card(lk_row)
+        kc.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+        a1 = ctk.CTkLabel(kc, text="", font=F(11), text_color=MUTED, anchor="w")
+        a1.pack(fill="x", padx=14, pady=(10, 0))
+        a2 = ctk.CTkLabel(kc, text="", font=F(24, "bold"), anchor="w")
+        a2.pack(fill="x", padx=14)
+        a3 = ctk.CTkLabel(kc, text="", font=F(11), text_color=MUTED, anchor="w", justify="left", wraplength=220)
+        a3.pack(fill="x", padx=14, pady=(0, 10))
+        l_kpis.append((a1, a2, a3))
+    l_mid = ctk.CTkFrame(l_scroll, fg_color="transparent")
+    l_mid.pack(fill="x", padx=8, pady=(0, 8))
+    l_mid.grid_columnconfigure(0, weight=3)
+    l_mid.grid_columnconfigure(1, weight=2)
+    ch_card = card(l_mid)
+    ch_card.grid(row=0, column=0, sticky="nsew")
+    ctk.CTkLabel(ch_card, text="Tiến trình học theo tuần", font=F(14, "bold"), anchor="w").pack(fill="x", padx=14,
+                                                                                            pady=(10, 0))
+    l_canvas = tk.Canvas(ch_card, height=230, highlightthickness=0, bd=0)
+    l_canvas.pack(fill="x", padx=14, pady=(4, 12))
+    mx_card = card(l_mid)
+    mx_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+    l_mx_title = ctk.CTkLabel(mx_card, text="Claude chấm so với sếp chấm", font=F(14, "bold"), anchor="w")
+    l_mx_title.pack(fill="x", padx=14, pady=(10, 6))
+    mx_grid = ctk.CTkFrame(mx_card, fg_color="transparent")
+    mx_grid.pack(fill="x", padx=14)
+    l_mx_note = ctk.CTkLabel(mx_card, text="", font=F(11), text_color=MUTED, anchor="w", justify="left",
+                             wraplength=420)
+    l_mx_note.pack(fill="x", padx=14, pady=(8, 12))
+    mx_cells = {}
+    for i in range(5):
+        mx_grid.grid_columnconfigure(i, weight=1, uniform="m")
+        for j in range(5):
+            txt = "Claude ＼ Sếp" if (i, j) == (0, 0) else (str(j - 1) if i == 0 else str(i - 1) if j == 0 else "")
+            lb = ctk.CTkLabel(mx_grid, text=txt, font=F(12, "bold" if i == 0 or j == 0 else "normal"), height=30,
+                              corner_radius=4, fg_color=("#E2E8F0", "#334155") if i == 0 or j == 0 else "transparent")
+            lb.grid(row=i, column=j, sticky="nsew", padx=1, pady=1)
+            mx_cells[(i, j)] = lb
+    l_tabs = ctk.CTkTabview(l_scroll, height=330, segmented_button_selected_color=ACCENT)
+    l_tabs.pack(fill="x", padx=8, pady=(0, 8))
+    for nm in ("Nhật ký hiệu chỉnh", "Quy luật rút ra", "Theo từng bước", "Mẫu đã học"):
+        l_tabs.add(nm)
+
+    def l_tree(parent, cols, height=9):
+        box = tk.Frame(parent, bd=0, highlightthickness=0)
+        box.pack(fill="both", expand=True, padx=4, pady=(0, 6))
+        tv = ttk.Treeview(box, columns=[c for c, _, _, _ in cols], show="headings", style="G.Treeview",
+                          height=height, selectmode="browse")
+        for c, txt, w, anc in cols:
+            tv.heading(c, text=txt, anchor=anc)
+            tv.column(c, width=w, minwidth=40, anchor=anc, stretch=(anc == "w"))
+        sb = ctk.CTkScrollbar(box, command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        return tv
+    t_log = l_tabs.tab("Nhật ký hiệu chỉnh")
+    ctk.CTkLabel(t_log, text="Những lần Claude đoán câu hoặc chấm điểm khác đi nhờ mẫu sếp sửa hoặc quy luật. "
+                             "Bấm đúp một dòng để mở cuộc gọi.", font=F(11), text_color=MUTED,
+                 anchor="w").pack(fill="x", padx=6, pady=(0, 4))
+    log_tree = l_tree(t_log, [("t", "Lúc", 95, "w"), ("cust", "Khách", 110, "w"), ("step", "Bước", 100, "w"),
+                              ("before", "Trước", 170, "w"), ("after", "Sau khi học", 170, "w"),
+                              ("used", "Nhờ mẫu / quy luật", 260, "w"), ("why", "Vì sao", 220, "w")])
+    t_rule = l_tabs.tab("Quy luật rút ra")
+    rh = ctk.CTkFrame(t_rule, fg_color="transparent")
+    rh.pack(fill="x", padx=6, pady=(0, 4))
+    l_rule_lbl = ctk.CTkLabel(rh, text="", font=F(11), text_color=MUTED, anchor="w", justify="left")
+    l_rule_lbl.pack(side="left")
+    l_rule_btn = ctk.CTkButton(rh, text="🧠 Rút lại quy luật ngay", height=28, width=170, font=F(12, "bold"),
+                               fg_color="#7C3AED", hover_color="#6D28D9", command=lambda: rules_now())
+    l_rule_btn.pack(side="right")
+    rule_tree = l_tree(t_rule, [("on", "Dùng", 55, "center"), ("id", "Mã", 50, "center"),
+                                ("text", "Quy luật", 560, "w"), ("from", "Từ mẫu", 200, "w")], height=6)
+    ctk.CTkLabel(t_rule, text="Lịch sử các lần rút quy luật", font=F(12, "bold"), anchor="w").pack(fill="x", padx=6)
+    rhist_tree = l_tree(t_rule, [("t", "Lúc", 110, "w"), ("n", "Số mẫu", 70, "e"), ("add", "Thêm", 420, "w"),
+                                 ("rm", "Bỏ", 300, "w")], height=3)
+    t_step = l_tabs.tab("Theo từng bước")
+    step_tree = l_tree(t_step, [("step", "Bước", 140, "w"), ("n", "Đoạn sếp nghe", 110, "e"),
+                                ("wh", "Máy nghe đúng", 120, "e"), ("ai", "Claude đoán đúng", 130, "e"),
+                                ("err", "Hay sai (máy nghe → sếp sửa)", 420, "w")])
+    t_smp = l_tabs.tab("Mẫu đã học")
+    ctk.CTkLabel(t_smp, text="Bấm đúp để bật / tắt một mẫu (mẫu tắt không đưa cho Claude học).", font=F(11),
+                 text_color=MUTED, anchor="w").pack(fill="x", padx=6, pady=(0, 4))
+    smp_tree = l_tree(t_smp, [("on", "Dùng", 55, "center"), ("t", "Lúc", 95, "w"), ("kind", "Loại", 130, "w"),
+                              ("cust", "Khách", 110, "w"), ("ai", "Máy nghe / Claude", 260, "w"),
+                              ("fixed", "Sếp chốt", 260, "w")])
+    for tv in (log_tree, rule_tree, rhist_tree, step_tree, smp_tree):
+        enhance_tree(tv, tk)
+    l_state = {"camps": {}}
+
+    def l_since():
+        days = {"7 ngày": 6, "30 ngày": 29}.get(l_period.get())
+        return None if days is None else T.week_of(T.now_iso(time.time() - days * 86400))
+
+    def pct_txt(a, b):
+        return "—" if not b else f"{round(100 * a / b)}%"
+
+    def draw_chart(st):
+        cv = l_canvas
+        cv.delete("all")
+        dark = ctk.get_appearance_mode() == "Dark"
+        bg, ink, mute, grid = (("#1E293B", "#E2E8F0", "#94A3B8", "#334155") if dark else
+                               ("#FFFFFF", "#0F172A", "#64748B", "#E2E8F0"))
+        cv.configure(bg=bg)
+        cv.update_idletasks()
+        W, H = max(cv.winfo_width(), 500), 230
+        x0, x1, y0, y1 = 46, W - 90, 30, H - 52
+        series = st["series"][-12:]
+        cum = st["cum"][-12:]
+        cv.create_line(x0 - 30, 12, x0 - 12, 12, fill=ACCENT_LINE[0], width=3)
+        cv.create_text(x0 - 6, 12, text="Chấm điểm khớp sếp", anchor="w", fill=mute, font=("Segoe UI", 9))
+        cv.create_line(x0 + 150, 12, x0 + 168, 12, fill=ACCENT_LINE[1], width=3)
+        cv.create_text(x0 + 174, 12, text="Claude đoán câu đúng", anchor="w", fill=mute, font=("Segoe UI", 9))
+        for v in (0, 25, 50, 75, 100):
+            y = y1 - (y1 - y0) * v / 100
+            cv.create_line(x0, y, x1, y, fill=grid if v else mute)
+            cv.create_text(x0 - 6, y, text=f"{v}%", anchor="e", fill=mute, font=("Segoe UI", 9))
+        if not series:
+            cv.create_text((x0 + x1) / 2, (y0 + y1) / 2, fill=mute, font=("Segoe UI", 11),
+                           text="Chưa có mẫu nào. Sếp sửa câu hoặc đặt điểm ở trang Nghe lại thì số liệu bắt đầu có.")
+            return
+        n = len(series)
+        xs = [x0 + (x1 - x0) * (i / (n - 1) if n > 1 else 0.5) for i in range(n)]
+        for i, (w, _h) in enumerate(series):
+            cv.create_text(xs[i], y1 + 34, text=w.split("-W")[-1] and f"T{w.split('-W')[-1]}", fill=mute,
+                           font=("Segoe UI", 9))
+            cv.create_text(xs[i], y1 + 16, text=f"{cum[i]} mẫu" if i == 0 else str(cum[i]), fill=mute,
+                           font=("Segoe UI", 8))
+        for k, (ok_k, n_k, lab) in enumerate((("score_ok", "score_n", "Chấm"), ("ai_ok", "ai_n", "Đoán"))):
+            pts = [(xs[i], y1 - (y1 - y0) * h[ok_k] / h[n_k], round(100 * h[ok_k] / h[n_k]))
+                   for i, (_w, h) in enumerate(series) if h.get(n_k)]
+            col = ACCENT_LINE[k]
+            if len(pts) > 1:
+                cv.create_line(*[c for p in pts for c in p[:2]], fill=col, width=2)
+            for x, y, _v in pts:
+                cv.create_oval(x - 4, y - 4, x + 4, y + 4, fill=col, outline=bg, width=2)
+            if pts:
+                cv.create_text(pts[-1][0] + 10, pts[-1][1], text=f"{lab} {pts[-1][2]}%", anchor="w", fill=ink,
+                               font=("Segoe UI", 9))
+    ACCENT_LINE = ("#2563EB", "#D97706")
+
+    def draw_learn():
+        learn = hub.get("learn") or {}
+        names = {k: (c.get("name") or k) for k, c in (hub.get("camps_all") or {}).items()}
+        l_state["camps"] = {v: k for k, v in names.items()}
+        l_camp_menu.configure(values=["Mọi chiến dịch"] + sorted(names.values()))
+        cid = l_state["camps"].get(l_camp.get())
+        st = T.learn_stats(learn, cid, l_since())
+        tot = st["tot"]
+        allst = T.learn_stats(learn, cid, None)
+        first = next((h for _w, h in allst["series"] if h.get("score_n") or h.get("ai_n")), {})
+
+        def delta(ok_k, n_k):
+            if not tot.get(n_k) or not first.get(n_k) or len(allst["series"]) < 2:
+                return ""
+            d_ = round(100 * tot[ok_k] / tot[n_k] - 100 * first[ok_k] / first[n_k])
+            return f"{'▲' if d_ >= 0 else '▼'} {abs(d_)} điểm so với tuần đầu · "
+        new_w = sum(h.get("score_n", 0) + h.get("text_n", 0) for w, h in allst["series"]
+                    if w >= T.week_of(T.now_iso()))
+        rv = [r for r in hub["calls"] if (not cid or r["campaign_id"] == cid) and
+              (r.get("data") or {}).get("score") is not None]
+        need = sum(1 for r in rv if (r.get("data") or {}).get("need_review") or r["status"] == T.S_REVIEW)
+        vals = (("Mẫu đã học", str(st["n_samples"]),
+                 f"{tot.get('text_n', 0)} câu sửa · {tot.get('score_n', 0)} lần đổi điểm · +{new_w} tuần này"),
+                ("Claude chấm điểm khớp sếp", pct_txt(tot.get("score_ok", 0), tot.get("score_n", 0)),
+                 delta("score_ok", "score_n") + f"lệch quá 1 điểm: {pct_txt(tot.get('score_far', 0), tot.get('score_n', 0))}"),
+                ("Claude đoán câu đúng", pct_txt(tot.get("ai_ok", 0), tot.get("ai_n", 0)),
+                 delta("ai_ok", "ai_n") + f"trên {tot.get('ai_n', 0)} câu sếp gõ lại"),
+                ("Máy nghe (Whisper) đúng", pct_txt(tot.get("whisper_ok", 0), tot.get("text_n", 0)),
+                 "đoạn sếp nghe lại mà không phải sửa"),
+                ("Cuộc phải nghe lại", pct_txt(need, len(rv)), f"{need}/{len(rv)} cuộc đã chấm (đang có)"))
+        for (a1, a2, a3), (t1, t2, t3), col in zip(l_kpis, vals, (None, ACCENT_LINE[0], ACCENT_LINE[1], None, None)):
+            a1.configure(text=t1)
+            a2.configure(text=t2, text_color=col or ("#0F172A", "#F1F5F9"))
+            a3.configure(text=t3)
+        draw_chart(allst if l_period.get() == "Tất cả" else st)
+        mx = st["matrix"]
+        total = sum(map(sum, mx))
+        l_mx_title.configure(text=f"Claude chấm so với sếp chấm ({total} cuộc)")
+        worst = (0, None)
+        for i in range(4):
+            for j in range(4):
+                v = mx[i][j]
+                hit, near = i == j, abs(i - j) == 1
+                mx_cells[(i + 1, j + 1)].configure(
+                    text=str(v), font=F(12, "bold" if hit else "normal"),
+                    fg_color=("#DBEAFE", "#1E3A8A") if hit and v else ("#F8FAFC", "#1E293B") if near else "transparent")
+                if i != j and v > worst[0]:
+                    worst = (v, (i, j))
+        l_mx_note.configure(text=("Ô xanh: Claude chấm đúng như sếp. " +
+                                  (f"Lệch hay gặp nhất: Claude chấm {worst[1][0]} mà sếp chấm {worst[1][1]} "
+                                   f"({worst[0]} cuộc)." if worst[1] else "Chưa có lần lệch nào.")) if total else
+                            "Chưa có lần sếp đổi điểm nào trong khoảng này.")
+        logs = [e for e in ((hub.get("learn_log") or {}).get("items") or []) if not cid or e["cid"] == cid]
+        sw = l_since()
+        if sw:
+            logs = [e for e in logs if T.week_of(e["t"]) >= sw]
+        sync_tree(log_tree, [(f"{e['call']}|{e['t']}|{n}", (fmt_time(e["t"]), e.get("phone", ""), e.get("step", ""),
+                                                          e.get("before", ""), e.get("after", ""),
+                                                          " · ".join(f"{u['code']} {u['desc']}" for u in e["used"]),
+                                                          e.get("why", "")), ())
+                             for n, e in enumerate(reversed(logs))])
+        rules = hub.get("learn_rules") or {}
+        sync_tree(rule_tree, [(r["id"], ("✓" if r.get("on", True) else "✗", r["id"], r["text"],
+                                         ", ".join(r.get("from") or [])), () if r.get("on", True) else ("skip",))
+                              for r in rules.get("rules", [])])
+        sync_tree(rhist_tree, [(str(n), (fmt_time(h["t"]), h.get("n", ""), " · ".join(h.get("added") or []) or "—",
+                                         " · ".join(h.get("removed") or []) or "—"), ())
+                               for n, h in enumerate(reversed(rules.get("history") or []))])
+        left = max(0, T.RULES_EVERY - (learn.get("n_total", 0) - int(rules.get("n_at", 0))))
+        l_rule_lbl.configure(text=(f"Rút lần cuối {fmt_time(rules['at'])} từ {rules.get('n_at', 0)} mẫu. "
+                                   if rules.get("at") else "Chưa rút quy luật lần nào. ") +
+                             (f"Máy tự động sẽ rút lại khi có thêm {left} mẫu mới. " if left else
+                              "Đã đủ mẫu mới, máy tự động sẽ rút lại ở lượt rảnh kế tiếp. ") +
+                             "Bấm đúp một quy luật để bật / tắt.")
+        steps = sorted(st["steps"].items(), key=lambda kv: -kv[1]["n"])
+        sync_tree(step_tree, [(n, (n, v["n"], pct_txt(v["whisper_ok"], v["n"]), pct_txt(v["ai_ok"], v["ai_n"]),
+                                   " · ".join(f"{k} ({c})" for k, c in sorted(v["errs"].items(),
+                                                                                key=lambda x: -x[1])[:3]) or "—"), ())
+                              for n, v in steps])
+        rows = []
+        for s_ in reversed(st["samples"][-400:]):
+            if s_["kind"] == "score":
+                kind, ai, fx = "Điểm", f"Claude {s_['ai']} · {s_.get('text', '')}", f"Sếp {s_['fixed']}"
+            else:
+                kind = "Câu · " + s_["step"] + ("" if s_.get("typed") else " (giữ chữ máy)")
+                ai = s_["heard"] + (f"  /  Claude: {s_['ai']}" if s_.get("ai") and s_["ai"] != s_["heard"] else "")
+                fx = s_["fixed"]
+            rows.append((s_["id"], ("✓" if s_.get("on", True) else "✗", fmt_time(s_["t"]), kind,
+                                    s_.get("phone", ""), ai, fx), () if s_.get("on", True) else ("skip",)))
+        sync_tree(smp_tree, rows)
+    for tv in (rule_tree, smp_tree):
+        tv.tag_configure("skip", foreground="#94A3B8")
+
+    def toggle_in(tv, fn):
+        sel = tv.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        on = tv.set(iid, "on") != "✓"
+        store = G.auto_store()
+        bg(lambda: fn(store, iid, on), lambda _v: refresh(force=True),
+           lambda e: mb.showwarning("Học từ sếp", str(e)))
+    smp_tree.bind("<Double-1>", lambda _e: toggle_in(smp_tree, T.toggle_sample))
+    rule_tree.bind("<Double-1>", lambda _e: toggle_in(rule_tree, T.toggle_rule))
+
+    def open_log_call(_e=None):
+        sel = log_tree.selection()
+        if not sel:
+            return
+        call_id = sel[0].split("|")[0]
+        r = next((x for x in hub["calls"] if x["call_id"] == call_id), None)
+        if r:
+            open_detail(r["campaign_id"])
+            view["focus"] = call_id
+            draw_detail()
+    log_tree.bind("<Double-1>", open_log_call)
+
+    def rules_now():
+        l_rule_btn.configure(state="disabled", text="⏳ Claude đang rút…")
+        store = G.auto_store()
+
+        def done(v):
+            l_rule_btn.configure(state="normal", text="🧠 Rút lại quy luật ngay")
+            if v is None:
+                mb.showinfo("Học từ sếp", "Chưa đủ mẫu để rút quy luật (cần ít nhất 3 mẫu sếp sửa).")
+            refresh(force=True)
+
+        def fail(e):
+            l_rule_btn.configure(state="normal", text="🧠 Rút lại quy luật ngay")
+            mb.showwarning("Học từ sếp", f"Rút quy luật lỗi: {e}")
+        bg(lambda: T.update_rules(store, lambda p: G.ask_claude("Bạn rút quy luật từ dữ liệu, trả lời bằng JSON.",
+                                                                  p, "sonnet"), force=True), done, fail)
+
     drawn = {}
 
     def data_sig():
@@ -1622,6 +1930,7 @@ def build(G, ui):
             return hash((tuple((r["call_id"], r.get("version"), r["status"]) for r in hub["calls"]),
                          repr(hub.get("camps_all")), repr(hub.get("crm")), repr(hub.get("robot")),
                          repr(hub.get("rules")), repr(hub.get("file_prog")), hub.get("err"),
+                         repr(hub.get("learn")), repr(hub.get("learn_log")), repr(hub.get("learn_rules")),
                          repr(st_main.get("queue"))))
         except Exception:
             return time.time()
@@ -1630,7 +1939,8 @@ def build(G, ui):
         """Chỉ vẽ lại trang khi dữ liệu thật sự đổi (trước đây 30 giây vẽ lại cả trang một lần nên bị nháy)."""
         sig = data_sig()
         try:
-            for name, pg, fn in (("o", pg_o, draw_overview), ("j", pg_j, draw_jobs), ("d", pg_d, draw_detail)):
+            for name, pg, fn in (("o", pg_o, draw_overview), ("j", pg_j, draw_jobs), ("d", pg_d, draw_detail),
+                                 ("l", pg_l, draw_learn)):
                 if pg.winfo_ismapped() and (force or name == "d" or drawn.get(name) != sig):
                     drawn[name] = sig
                     fn()
@@ -1648,7 +1958,7 @@ def build(G, ui):
             b.configure(text="🎧   Nghe lại" + (f"   ({n})" if n else ""))
 
     def tick():
-        visible = any(p.winfo_ismapped() for p in (pg_o, pg_j, pg_d))
+        visible = any(p.winfo_ismapped() for p in (pg_o, pg_j, pg_d, pg_l))
         if visible and time.time() - hub["at"] > REFRESH_SEC:
             refresh()
         else:
@@ -1656,7 +1966,7 @@ def build(G, ui):
         root.after(5000, tick)
 
     def on_show(name):
-        if name in ("overview", "jobs", "detail"):
+        if name in ("overview", "jobs", "detail", "learn"):
             if time.time() - hub["at"] > 5:
                 refresh()
             else:

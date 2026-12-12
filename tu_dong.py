@@ -186,10 +186,11 @@ def act_on_calls(store, rows, action, rules_of=None, progress=None, workers=6):
     from concurrent.futures import ThreadPoolExecutor
     res = {"ok": 0, "bad": 0, "n": 0}
     lock = threading.Lock()
+    samples = []
 
     def one(r):
         try:
-            good = _act_one(store, r, action, rules_of)
+            good = _act_one(store, r, action, rules_of, samples)
         except ValueError:
             raise
         except Exception:
@@ -209,10 +210,15 @@ def act_on_calls(store, rows, action, rules_of=None, progress=None, workers=6):
     else:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             list(ex.map(one, rows))
+    if samples:
+        try:
+            add_samples(store, samples)
+        except Exception:
+            pass
     return res["ok"], res["bad"]
 
 
-def _act_one(store, r, action, rules_of=None):
+def _act_one(store, r, action, rules_of=None, samples=None):
     if True:
         d = dict(r.get("data") or {})
         st = r["status"]
@@ -242,6 +248,11 @@ def _act_one(store, r, action, rules_of=None):
             new = S_REVIEW
         elif action.startswith("score") and action[5:] in ("0", "1", "2", "3"):
             sc = int(action[5:])
+            smp = score_sample(r, sc)
+            if smp is not None and samples is not None:
+                samples.append(smp)
+            if "ai_score" not in d and d.get("score") is not None and not d.get("manual"):
+                d["ai_score"], d["ai_reason"] = d["score"], d.get("reason", "")
             for k in ("skipped", "error", "need_review", "hold_reason", "filtered"):
                 d.pop(k, None)
             d.update(score=sc, reason=f"Sếp đặt {sc} điểm", reviewed=True, manual=True)
@@ -717,7 +728,7 @@ class Engine:
             return True
         self.set_state(f"Claude đang chấm {len(mine)} cuộc ({camp.get('name') or rows[0]['campaign_id']})")
         try:
-            res = self.h["score"](mine, camp)
+            res = dict(self.h["score"](mine, camp))
         except Exception as e:
             self.log(f"Claude lỗi: {e}")
             for cur in mine:
@@ -726,6 +737,8 @@ class Engine:
             if cb:
                 cb(e)
             return True
+        ref = res.pop("__ref__", None) or {}
+        logs = []
         for cur in mine:
             got = res.get(cur["call_id"])
             if not got:
@@ -753,8 +766,18 @@ class Engine:
                 status, extra = S_DONE, {"skipped": f"{score} điểm, quy tắc không đẩy"}
             if reason_hold and status == S_REVIEW:
                 extra["hold_reason"] = reason_hold
+            if not cur["data"].get("manual"):
+                extra.update(ai_score=score, ai_reason=got.get("reason", ""))
+            if got.get("applied"):
+                extra["applied"] = len(got["applied"])
+                logs += log_entries(cur, got["applied"], ref)
             self._save(cur, status, score=score, reason=got.get("reason", ""), guess=got.get("guess") or {},
                        need_review=bool(hold), tries=0, retry_at=0, **extra)
+        if logs:
+            try:
+                add_log(self.store, logs)
+            except Exception as e:
+                self.log(f"Không ghi được nhật ký học: {e}")
         return True
 
     # ---- đẩy Sheet CRM
@@ -821,9 +844,14 @@ class Engine:
             r = self.cache.get(call_id)
         if not r:
             raise KeyError("không thấy cuộc này")
+        samples = text_samples(r, fixes)
         for _ in range(3):
             fixed = dict(r["data"].get("fixed") or {}, **fixes)
             if self._save(r, S_HEARD, fixed=fixed, reviewed=True, tries=0, retry_at=0):
+                try:
+                    add_samples(self.store, samples)
+                except Exception as e:
+                    self.log(f"Không ghi được mẫu học: {e}")
                 return True
             self.refresh()
             r = self.cache.get(call_id) or r
@@ -855,6 +883,17 @@ class Engine:
             except Exception as e:
                 self.log(f"Lỗi chế độ tự động: {e}")
                 did = False
+            if not did and self.h.get("learn_rules") and self.clock() - self.__dict__.get("rules_at", 0) > 600:
+                self.rules_at = self.clock()
+                try:
+                    learn = (self.kv.get(LEARN_KEY) or ({}, 0))[0] or {}
+                    rules = (self.kv.get(RULES_KEY) or ({}, 0))[0] or {}
+                    if need_new_rules(learn, rules):
+                        self.set_state("Claude đang rút quy luật từ mẫu sếp sửa")
+                        if update_rules(self.store, self.h["learn_rules"]):
+                            self.log("Đã rút lại quy luật từ các mẫu sếp sửa.")
+                except Exception as e:
+                    self.log(f"Rút quy luật lỗi: {e}")
             if not did:
                 c = self.counts()
                 self.set_state(f"Rảnh · chờ nghe {c[S_REVIEW]}, lỗi {c[S_ERR_DL] + c[S_ERR_CL] + c[S_ERR_PUSH]}")
@@ -863,7 +902,7 @@ class Engine:
 
 
 # ----------------------------------------------------------------- Chấm điểm bằng Claude
-def build_score_system(camp, learned_pairs=()):
+def build_score_system(camp, learned_pairs=(), examples=None):
     scale = "\n".join(f"- {s}: {t}" for s, t in SCORE_SCALE)
     lines = ["Bạn là người đánh giá chất lượng khách hàng tiềm năng cho đội telesale ở Việt Nam.",
              "Dữ liệu là lời khách nói trong cuộc gọi tự động (bot hỏi, khách trả lời), đã chuyển từ ghi âm "
@@ -874,16 +913,24 @@ def build_score_system(camp, learned_pairs=()):
     qs = camp.get("questions") or {}
     if qs:
         lines += ["", "Câu bot hỏi ở từng bước:"] + [f"- {k}: {v}" for k, v in qs.items() if v]
-    if learned_pairs:
+    if examples:
+        lines += examples
+    elif learned_pairs:
         lines += ["", "NHỮNG LẦN SẾP ĐÃ NGHE LẠI VÀ SỬA (bước | máy nghe thành → khách thực sự nói):"]
         lines += [f"- {s} | {h} → {f}" for s, h, f in learned_pairs]
     lines += ["", "VIỆC 1 - ĐOÁN LẠI LỜI KHÁCH từng bước, sửa chữ nghe sai cho hợp lý, không bịa thêm ý. "
               "Đoạn ghi [sếp đã sửa] thì giữ nguyên. Đoạn \"(không nghe rõ)\" không đoán được thì giữ nguyên.",
               "VIỆC 2 - CHẤM ĐIỂM 0-3 theo thang trên, nêu lý do ngắn.",
-              "Nếu lời khách quá mù mờ để chấm chắc chắn thì đặt \"chac\": false.",
-              "", "Trả lời CHỈ bằng JSON đúng dạng:",
+              "Nếu lời khách quá mù mờ để chấm chắc chắn thì đặt \"chac\": false."]
+    if examples:
+        lines += ["VIỆC 3 - GHI LẠI HIỆU CHỈNH: khi một mẫu (#T…, #D…) hoặc quy luật (R…) ở trên làm bạn đoán câu "
+                  "hoặc chấm điểm KHÁC với nếu không có nó, thêm vào \"ap_dung\" một mục: mã mẫu, bước (hoặc "
+                  "\"điểm\"), trước (máy nghe / điểm bạn định chấm), sau (câu / điểm cuối), vì sao. Không có thì để []."]
+    lines += ["", "Trả lời CHỈ bằng JSON đúng dạng:",
               '{"ket_qua": [{"ma": "<mã cuộc>", "doan": {"<tên bước>": "<câu khách nói>"}, '
-              '"diem": <0-3>, "ly_do": "<ngắn>", "chac": true}]}',
+              '"diem": <0-3>, "ly_do": "<ngắn>", "chac": true'
+              + (', "ap_dung": [{"mau": "#T3", "buoc": "<tên bước hoặc điểm>", "truoc": "...", "sau": "...", '
+                 '"vi_sao": "..."}]' if examples else "") + '}]}',
               "Mỗi cuộc đầu vào phải có đúng một kết quả."]
     return "\n".join(lines)
 
@@ -920,9 +967,348 @@ def parse_score_output(text):
             score = 0
         g = it.get("doan") if isinstance(it.get("doan"), dict) else {}
         g = {k: str(v).replace("[sếp đã sửa]", "").strip() for k, v in g.items()}
+        ap = [a for a in (it.get("ap_dung") or []) if isinstance(a, dict)] if isinstance(it.get("ap_dung"), list) else []
         out[ma] = {"score": score, "reason": str(it.get("ly_do") or "").strip(), "guess": g,
-                   "unsure": it.get("chac") is False}
+                   "unsure": it.get("chac") is False, "applied": ap}
     return out
+
+
+# ----------------------------------------------------------------- Học từ sếp
+# kv "learn2"  = {"samples": [mẫu], "hist": {cid: {tuần: {...đếm}}}}  (mẫu = 1 câu sếp sửa hoặc 1 lần sếp đổi điểm)
+# kv "learn_log" = {"items": [hiệu chỉnh]}  Claude ghi lại khi một mẫu/quy luật làm nó đoán hoặc chấm khác đi
+# kv "learn_rules" = {"rules": [{id, text, from, on}], "n_at": số mẫu lúc rút, "at", "history": [...]}
+LEARN_KEY, LOG_KEY, RULES_KEY = "learn2", "learn_log", "learn_rules"
+LEARN_MAX, LOG_MAX = 600, 300
+LEARN_TEXT_IN_PROMPT, LEARN_SCORE_IN_PROMPT = 80, 40
+RULES_EVERY = 20                 # đủ 20 mẫu mới thì rút lại quy luật
+UNCLEAR = "(không nghe rõ)"
+
+
+def _norm_txt(t):
+    t = re.sub(r"[^\w\s]", " ", str(t or "").lower())
+    return " ".join(t.split())
+
+
+def same_text(a, b, thr=0.85):
+    import difflib
+    a, b = _norm_txt(a), _norm_txt(b)
+    if not a and not b:
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= thr
+
+
+def week_of(iso):
+    try:
+        d = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except Exception:
+        d = datetime.datetime.now(datetime.timezone.utc)
+    y, w, _ = d.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def _cut(t, n=160):
+    t = str(t or "").strip()
+    return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def text_samples(r, fixes, typed=None, t=None):
+    """Mẫu học từ một lần sếp nghe lại: fixes {bước: câu sếp chốt}; typed = các bước sếp gõ (còn lại = giữ chữ máy)."""
+    d = r.get("data") or {}
+    heard, guess = d.get("heard") or {}, d.get("guess") or {}
+    out = []
+    for n, v in fixes.items():
+        h = (heard.get(n) or {}).get("text") or ""
+        if not v or v.strip() == UNCLEAR and not h:
+            continue
+        out.append({"id": f"{r['call_id']}:{n}", "t": t or now_iso(), "cid": r["campaign_id"], "call": r["call_id"],
+                    "phone": d.get("phone", ""), "kind": "text", "step": n, "heard": _cut(h),
+                    "ai": _cut(guess.get(n) or ""), "fixed": _cut(v), "typed": typed is None or n in typed,
+                    "on": True})
+    return out
+
+
+def score_sample(r, new_score, t=None):
+    """Mẫu học khi sếp đặt điểm: chỉ có ý nghĩa nếu trước đó Claude đã chấm."""
+    d = r.get("data") or {}
+    ai = d.get("ai_score", d.get("score") if not d.get("manual") else None)
+    if ai is None:
+        return None
+    return {"id": f"{r['call_id']}:score", "t": t or now_iso(), "cid": r["campaign_id"], "call": r["call_id"],
+            "phone": d.get("phone", ""), "kind": "score", "ai": int(ai), "fixed": int(new_score),
+            "text": _cut(answers_text(d), 300), "reason": _cut(d.get("ai_reason") or d.get("reason") or "", 120),
+            "on": True}
+
+
+def answers_text(d):
+    heard, guess, fixed = d.get("heard") or {}, d.get("guess") or {}, d.get("fixed") or {}
+    parts = []
+    for s in d.get("steps") or []:
+        n = s["name"]
+        t = fixed.get(n) or guess.get(n) or (heard.get(n) or {}).get("text") or ""
+        if t:
+            parts.append(f"{n}: {t}")
+    return " · ".join(parts)
+
+
+def _hist_add(hist, s):
+    h = hist.setdefault(s["cid"], {}).setdefault(week_of(s["t"]), {})
+    def inc(k, v=1):
+        h[k] = h.get(k, 0) + v
+    if s["kind"] == "score":
+        inc("score_n")
+        inc("score_ok", int(s["ai"] == s["fixed"]))
+        inc("score_far", int(abs(s["ai"] - s["fixed"]) > 1))
+    else:
+        inc("text_n")
+        inc("whisper_ok", int(same_text(s["heard"], s["fixed"])))
+        if s.get("typed") and s.get("ai"):
+            inc("ai_n")
+            inc("ai_ok", int(same_text(s["ai"], s["fixed"])))
+
+
+def kv_update(store, key, fn, default, tries=4):
+    """Đọc - sửa - ghi một khoá kv, thử lại khi máy kia vừa ghi."""
+    for _ in range(tries):
+        val, ver = store.kv().get(key) or (None, 0)
+        val = val if isinstance(val, type(default)) else json.loads(json.dumps(default))
+        new = fn(val)
+        if new is None:
+            return val
+        won, _v = store.kv_put(key, new, ver)
+        if won:
+            return new
+    raise RuntimeError(f"không ghi được {key} (máy kia đang ghi), thử lại sau")
+
+
+def add_samples(store, samples):
+    samples = [s for s in samples if s]
+    if not samples:
+        return None
+
+    def fn(v):
+        v.setdefault("samples", [])
+        v.setdefault("hist", {})
+        by = {s["id"]: i for i, s in enumerate(v["samples"])}
+        for s in samples:
+            if s["id"] in by:
+                old = v["samples"][by[s["id"]]]
+                s["on"] = old.get("on", True)
+                v["samples"][by[s["id"]]] = s       # sửa lại cùng chỗ: không đếm 2 lần
+            else:
+                _hist_add(v["hist"], s)
+                v["samples"].append(s)
+        v["samples"] = v["samples"][-LEARN_MAX:]
+        v["n_total"] = sum(h.get("score_n", 0) + h.get("text_n", 0)
+                           for c in v["hist"].values() for h in c.values())
+        return v
+    return kv_update(store, LEARN_KEY, fn, {})
+
+
+def toggle_sample(store, sid, on):
+    def fn(v):
+        for s in v.get("samples", []):
+            if s["id"] == sid:
+                s["on"] = bool(on)
+        return v
+    return kv_update(store, LEARN_KEY, fn, {})
+
+
+def pick_examples(learn, cid, legacy_pairs=()):
+    """Chọn mẫu đưa vào prompt: câu sửa (mọi chiến dịch, ưu tiên chiến dịch này) và điểm sếp đổi (đúng chiến dịch,
+    ưu tiên lần Claude chấm lệch). Trả (text, score) — mỗi mẫu có mã #Tn/#Dn để Claude dẫn lại."""
+    ss = [s for s in (learn or {}).get("samples", []) if s.get("on", True)]
+    txt = [s for s in ss if s["kind"] == "text" and s.get("typed") and not same_text(s["heard"], s["fixed"], 0.99)]
+    txt.sort(key=lambda s: (s["cid"] == cid, s["t"]))
+    seen, text = set(), []
+    for s in reversed(txt):
+        k = (s["step"], _norm_txt(s["heard"]), _norm_txt(s["fixed"]))
+        if k not in seen:
+            seen.add(k)
+            text.append(s)
+        if len(text) >= LEARN_TEXT_IN_PROMPT:
+            break
+    for st, h, f in reversed(list(legacy_pairs)):
+        if len(text) >= LEARN_TEXT_IN_PROMPT:
+            break
+        k = (st, _norm_txt(h), _norm_txt(f))
+        if k not in seen and f.strip() != UNCLEAR:
+            seen.add(k)
+            text.append({"id": f"cu:{len(text)}", "kind": "text", "step": st, "heard": h, "fixed": f, "legacy": True})
+    sc = [s for s in ss if s["kind"] == "score" and s["cid"] == cid]
+    sc.sort(key=lambda s: (s["ai"] != s["fixed"], s["t"]))
+    score = list(reversed(sc))[:LEARN_SCORE_IN_PROMPT]
+    return text, score
+
+
+def example_lines(text, score, rules=()):
+    lines, ref = [], {}
+    if rules:
+        lines += ["", "QUY LUẬT ĐÃ RÚT RA TỪ CÁC LẦN SẾP SỬA (mã | quy luật):"]
+        for r in rules:
+            lines.append(f"- {r['id']} | {r['text']}")
+            ref[r["id"]] = {"kind": "rule", "id": r["id"], "text": r["text"]}
+    if text:
+        lines += ["", "CÂU SẾP ĐÃ NGHE LẠI VÀ SỬA (mã | bước | máy nghe thành → khách thực sự nói):"]
+        for i, s in enumerate(text, 1):
+            lines.append(f"- #T{i} | {s['step']} | {s['heard']} → {s['fixed']}")
+            ref[f"#T{i}"] = s
+    if score:
+        lines += ["", "ĐIỂM SẾP ĐÃ CHẤM LẠI (mã | lời khách | Claude chấm → sếp chấm):"]
+        for i, s in enumerate(score, 1):
+            lines.append(f"- #D{i} | {s['text']} | {s['ai']} → {s['fixed']}")
+            ref[f"#D{i}"] = s
+    return lines, ref
+
+
+def learn_stats(learn, cid=None, since_week=None):
+    """Số liệu cho trang Học từ sếp."""
+    hist = (learn or {}).get("hist", {})
+    weeks = {}
+    for c, hw in hist.items():
+        if cid and c != cid:
+            continue
+        for w, h in hw.items():
+            acc = weeks.setdefault(w, {})
+            for k, v in h.items():
+                acc[k] = acc.get(k, 0) + v
+    series = sorted(weeks.items())
+    tot = {}
+    for w, h in series:
+        if since_week and w < since_week:
+            continue
+        for k, v in h.items():
+            tot[k] = tot.get(k, 0) + v
+    ss = [s for s in (learn or {}).get("samples", []) if not cid or s["cid"] == cid]
+    if since_week:
+        ss = [s for s in ss if week_of(s["t"]) >= since_week]
+    matrix = [[0] * 4 for _ in range(4)]
+    steps = {}
+    for s in ss:
+        if s["kind"] == "score":
+            matrix[max(0, min(3, s["ai"]))][max(0, min(3, s["fixed"]))] += 1
+        else:
+            st = steps.setdefault(s["step"], {"n": 0, "whisper_ok": 0, "ai_n": 0, "ai_ok": 0, "errs": {}})
+            st["n"] += 1
+            if same_text(s["heard"], s["fixed"]):
+                st["whisper_ok"] += 1
+            elif s.get("typed"):
+                k = f"{_cut(s['heard'], 30)} → {_cut(s['fixed'], 30)}"
+                st["errs"][k] = st["errs"].get(k, 0) + 1
+            if s.get("typed") and s.get("ai"):
+                st["ai_n"] += 1
+                st["ai_ok"] += int(same_text(s["ai"], s["fixed"]))
+    pct = lambda a, b: (100.0 * a / b) if b else None
+    cum, run = [], 0
+    for w, h in series:
+        run += h.get("score_n", 0) + h.get("text_n", 0)
+        cum.append(run)
+    return {"tot": tot, "series": series, "cum": cum, "matrix": matrix, "steps": steps, "pct": pct,
+            "n_samples": sum(h.get("score_n", 0) + h.get("text_n", 0) for _w, h in series),
+            "samples": ss}
+
+
+def add_log(store, entries):
+    entries = [e for e in entries if e]
+    if not entries:
+        return None
+
+    def fn(v):
+        v["items"] = (v.get("items") or []) + entries
+        v["items"] = v["items"][-LOG_MAX:]
+        return v
+    return kv_update(store, LOG_KEY, fn, {})
+
+
+def log_entries(call, applied, ref, t=None):
+    """Biến danh sách "ap_dung" Claude trả về thành dòng nhật ký hiệu chỉnh."""
+    d = call.get("data") or {}
+    out = []
+    for a in applied or []:
+        codes = [c.strip() for c in re.split(r"[,\s]+", str(a.get("mau") or "")) if c.strip()]
+        used = []
+        for c in codes:
+            s = ref.get(c) or ref.get("#" + c.lstrip("#"))
+            if not s:
+                continue
+            if s.get("kind") == "rule":
+                used.append({"code": c, "rule": s["id"], "desc": _cut(s["text"], 120)})
+            elif s.get("kind") == "score":
+                used.append({"code": c, "sample": s.get("id"), "desc": f"{_cut(s['text'], 60)}: {s['ai']} → {s['fixed']}"})
+            else:
+                used.append({"code": c, "sample": s.get("id"),
+                             "desc": f"{s['step']}: {_cut(s['heard'], 40)} → {_cut(s['fixed'], 40)}"})
+        if not used:
+            continue
+        out.append({"t": t or now_iso(), "cid": call["campaign_id"], "call": call["call_id"],
+                    "phone": d.get("phone", ""), "step": _cut(a.get("buoc") or "", 40),
+                    "before": _cut(a.get("truoc") or "", 120), "after": _cut(a.get("sau") or "", 120),
+                    "why": _cut(a.get("vi_sao") or "", 160), "used": used})
+    return out
+
+
+def rules_prompt(samples):
+    lines = ["Bạn giúp một đội telesale rút ra QUY LUẬT từ những lần sếp sửa lại kết quả của máy.",
+             "Dưới đây là các mẫu: câu máy nghe sai và câu sếp sửa đúng, hoặc điểm Claude chấm và điểm sếp chấm lại.",
+             "Hãy rút ra tối đa 15 quy luật ngắn, cụ thể, dùng được cho lần sau (ví dụ: 'vin hôn' nghĩa là 'Vinhomes'; "
+             "khách nói 'để anh xem đã' mà không hỏi gì thêm thì sếp chấm 0). Chỉ ghi quy luật có ít nhất 2 mẫu ủng hộ "
+             "hoặc rất rõ ràng. Không bịa.",
+             "", "Trả lời CHỈ bằng JSON: {\"quy_luat\": [{\"noi_dung\": \"...\", \"mau\": [\"<mã mẫu>\", ...]}]}", "",
+             "MẪU:"]
+    for s in samples:
+        if s["kind"] == "text":
+            lines.append(f"- {s['id']} | câu | {s['step']} | {s['heard']} → {s['fixed']}")
+        else:
+            lines.append(f"- {s['id']} | điểm | {s['text']} | Claude {s['ai']} → sếp {s['fixed']}")
+    return "\n".join(lines)
+
+
+def need_new_rules(learn, rules):
+    n = (learn or {}).get("n_total", 0)
+    return n - int((rules or {}).get("n_at", 0)) >= RULES_EVERY
+
+
+def update_rules(store, ask, force=False):
+    """ask(prompt) -> chữ Claude trả. Rút lại quy luật khi đủ mẫu mới; ghi lịch sử thêm/bớt."""
+    kv = store.kv()
+    learn = (kv.get(LEARN_KEY) or ({}, 0))[0] or {}
+    rules = (kv.get(RULES_KEY) or ({}, 0))[0] or {}
+    if not force and not need_new_rules(learn, rules):
+        return None
+    ss = [s for s in learn.get("samples", []) if s.get("on", True) and
+          (s["kind"] == "score" or (s.get("typed") and not same_text(s["heard"], s["fixed"], 0.99)))][-300:]
+    if len(ss) < 3:
+        return None
+    out = ask(rules_prompt(ss))
+    m = re.search(r"\{.*\}", out or "", re.S)
+    if not m:
+        raise ValueError("Claude không trả JSON quy luật")
+    got = json.loads(m.group(0)).get("quy_luat") or []
+    off = {_norm_txt(r["text"]) for r in rules.get("rules", []) if not r.get("on", True)}
+    new = []
+    for i, g in enumerate(got[:15], 1):
+        t = _cut(g.get("noi_dung") or "", 200)
+        if t:
+            new.append({"id": f"R{i}", "text": t, "from": [str(x) for x in (g.get("mau") or [])][:10],
+                        "on": _norm_txt(t) not in off})
+    old_t = {_norm_txt(r["text"]): r["text"] for r in rules.get("rules", [])}
+    new_t = {_norm_txt(r["text"]): r["text"] for r in new}
+    entry = {"t": now_iso(), "n": learn.get("n_total", 0),
+             "added": [t for k, t in new_t.items() if k not in old_t],
+             "removed": [t for k, t in old_t.items() if k not in new_t]}
+
+    def fn(v):
+        hist = (v.get("history") or []) + [entry]
+        return {"rules": new, "n_at": learn.get("n_total", 0), "at": entry["t"], "history": hist[-50:]}
+    return kv_update(store, RULES_KEY, fn, {})
+
+
+def toggle_rule(store, rid, on):
+    def fn(v):
+        for r in v.get("rules", []):
+            if r["id"] == rid:
+                r["on"] = bool(on)
+        return v
+    return kv_update(store, RULES_KEY, fn, {})
 
 
 # ----------------------------------------------------------------- Cập nhật phiên bản

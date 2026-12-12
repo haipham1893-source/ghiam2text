@@ -306,3 +306,60 @@ def test_bulk_score0_marks_skip_at_once_with_progress():
     for r in store.calls("0000")[0]:
         d = r["data"] if isinstance(r["data"], dict) else json.loads(r["data"])
         assert r["status"] == T.S_DONE and d["skipped"] and d["score"] == 0
+
+
+def test_learning_samples_examples_log_and_rules():
+    fake = setup_store()
+    log = []
+    h = hooks(log)
+    h["score"] = lambda calls, camp: {c["call_id"]: {"score": 1, "reason": "x"} for c in calls}
+    a = T.Engine(T.Store(fake), "A", h)
+    drain([a])
+    store = T.Store(fake)
+    rows = store.calls("0000")[0]
+    r0 = rows[0]
+    d0 = r0["data"] if isinstance(r0["data"], dict) else json.loads(r0["data"])
+    assert d0["ai_score"] == 1
+    # sếp đặt 0 điểm -> mẫu điểm (Claude 1 -> sếp 0)
+    T.act_on_calls(store, [r0], "score0")
+    learn = store.kv()[T.LEARN_KEY][0]
+    sm = [s for s in learn["samples"] if s["kind"] == "score"]
+    assert len(sm) == 1 and sm[0]["ai"] == 1 and sm[0]["fixed"] == 0
+    # sếp sửa câu -> mẫu câu, sửa lại lần nữa không đếm 2 lần
+    r1 = dict(rows[1], data=rows[1]["data"] if isinstance(rows[1]["data"], dict) else json.loads(rows[1]["data"]))
+    step = r1["data"]["steps"][0]["name"]
+    r1["data"]["heard"] = {step: {"text": "con hộ chung cư"}}
+    T.add_samples(store, T.text_samples(r1, {step: "căn hộ chung cư"}))
+    T.add_samples(store, T.text_samples(r1, {step: "căn hộ chung cư ạ"}))
+    learn = store.kv()[T.LEARN_KEY][0]
+    st = T.learn_stats(learn)
+    assert st["tot"]["text_n"] == 1 and st["tot"]["score_n"] == 1 and st["tot"]["score_ok"] == 0
+    assert st["matrix"][1][0] == 1
+    text, score = T.pick_examples(learn, r1["campaign_id"])
+    lines, ref = T.example_lines(text, score, [{"id": "R1", "text": "con hộ là căn hộ"}])
+    assert "#T1" in ref and "R1" in ref and any("căn hộ" in l for l in lines)
+    sysmsg = T.build_score_system({}, examples=lines)
+    assert "ap_dung" in sysmsg
+    out = T.parse_score_output('{"ket_qua": [{"ma": "c1", "diem": 2, "ly_do": "a", "doan": {}, '
+                               '"ap_dung": [{"mau": "#T1", "buoc": "Nhu cầu", "truoc": "con hộ", "sau": "căn hộ", '
+                               '"vi_sao": "sếp đã sửa"}]}]}')
+    ent = T.log_entries({"call_id": "c1", "campaign_id": "x", "data": {}}, out["c1"]["applied"], ref)
+    assert ent and ent[0]["used"][0]["code"] == "#T1"
+    T.add_log(store, ent)
+    assert len(store.kv()[T.LOG_KEY][0]["items"]) == 1
+    # rút quy luật
+    got = T.update_rules(store, lambda p: '{"quy_luat": [{"noi_dung": "con hộ là căn hộ", "mau": ["a"]}]}', force=True)
+    assert got is None or got["rules"][0]["text"] == "con hộ là căn hộ"
+
+
+def test_engine_writes_learn_log_from_ref():
+    fake = setup_store()
+    log = []
+    h = hooks(log)
+    ref = {"#T1": {"kind": "text", "id": "x:Nhu cầu", "step": "Nhu cầu", "heard": "con hộ", "fixed": "căn hộ"}}
+    h["score"] = lambda calls, camp: dict({c["call_id"]: {"score": 2, "reason": "x", "applied": [
+        {"mau": "#T1", "buoc": "Nhu cầu", "truoc": "con hộ", "sau": "căn hộ", "vi_sao": "mẫu"}]} for c in calls},
+        __ref__=ref)
+    drain([T.Engine(T.Store(fake), "A", h)])
+    items = T.Store(fake).kv()[T.LOG_KEY][0]["items"]
+    assert items and items[0]["after"] == "căn hộ"
