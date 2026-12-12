@@ -243,6 +243,8 @@ def build(G, ui):
         eng = st["eng"]
         camp_tv.delete(*camp_tv.get_children())
         for cid, c in st["camps"].items():
+            if c.get("deleted"):
+                continue
             cnt = eng.counts(cid) if eng else {}
             busy = sum(cnt.get(s, 0) for s in (T.S_NEW, T.S_HEARING, T.S_HEARD, T.S_SCORING, T.S_PUSH))
             err = sum(cnt.get(s, 0) for s in (T.S_ERR_DL, T.S_ERR_CL, T.S_ERR_PUSH))

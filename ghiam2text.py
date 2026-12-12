@@ -1843,7 +1843,7 @@ class ReviewBook:
 
 # ----------------------------------------------------------------- Giao diện mới
 # ----------------------------------------------------------------- Chế độ tự động (robot UCall → Sheet CRM)
-APP_VERSION = "13.0"
+APP_VERSION = "13.1"
 AUTO_FILE = os.path.join(SCRIPT_DIR, "_tu_dong.json")       # bật/tắt tự động trên máy này
 ROBOT_PROFILE = os.path.join(APP_DIR, "robot_profile")       # trình duyệt riêng của robot (giữ phiên đăng nhập)
 ROBOT_FAIL_DIR = os.path.join(APP_DIR, "robot_loi")
@@ -2558,19 +2558,19 @@ def gui():
             refresh_results(force=True)
             log(f"Đã nhận {added} job.")
 
-    def remove_item():
-        it = selected_item()
+    def remove_item(it=None, both=None):
+        it = it or selected_item()
         if not it:
-            return
+            return False
         if it.get("status", "").startswith("Đang"):
             messagebox.showinfo("Ghi Âm → Text", "File này đang chạy, bấm Tạm dừng trước.")
-            return
+            return False
         if it.get("drive_id") and read_sync():
-            ans = messagebox.askyesnocancel(
+            ans = both if both is not None else messagebox.askyesnocancel(
                 "Ghi Âm → Text", "Job này đang đồng bộ với máy khác.\n\nCó: xóa ở cả máy khác (bỏ file trên Drive vào "
                 "thùng rác).\nKhông: chỉ bỏ khỏi máy này.")
             if ans is None:
-                return
+                return False
             if ans:
                 def job(it_=dict(it)):
                     try:
@@ -2587,6 +2587,7 @@ def gui():
         if path_var.get() == it["path"]:
             path_var.set(st["queue"][0]["path"] if st["queue"] else "")
         fill_queue()
+        return True
 
     bar_row = ctk.CTkFrame(pg, fg_color="transparent")
     bar_row.pack(fill="x", padx=28, pady=6)
@@ -2927,6 +2928,7 @@ def gui():
     rtree.bind("<Configure>", lambda _e: root.after_idle(layout_buttons), add="+")
     rtree.bind("<<TreeviewSelect>>", lambda _e: root.after_idle(layout_buttons), add="+")
     rtree.bind("<B1-Motion>", lambda _e: root.after_idle(layout_buttons), add="+")
+    rtree.bind("<<TreeSorted>>", lambda _e: root.after_idle(layout_buttons), add="+")
     rtree.bind("<MouseWheel>", lambda _e: close_editor(), add="+")
     rtree.bind("<Button-4>", lambda _e: close_editor(), add="+")
     rtree.bind("<Button-5>", lambda _e: close_editor(), add="+")
@@ -4748,6 +4750,11 @@ def gui():
                 on_qselect()
                 return
     gui_fn["select_job"] = select_job
+
+    def remove_job(path, both=True):
+        it = next((x for x in st["queue"] if x["path"] == path), None)
+        return bool(it) and remove_item(it, both)
+    gui_fn["remove_job"] = remove_job
     try:
         try:
             import giao_dien
@@ -4764,6 +4771,7 @@ def gui():
             "MUTED": MUTED, "auto": st.get("auto") or {}, "gui_fn": gui_fn, "st": st, "statusbar": statusbar,
             "nav_btns": nav_btns})
         gui_fn.update(gd)
+        giao_dien.enhance_all(root, tk, ttk)
         show("overview")
     except Exception as e_:
         import traceback

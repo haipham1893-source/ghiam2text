@@ -16,6 +16,45 @@ REFRESH_SEC = 30
 STEP_COLORS = ("#64748B", "#2563EB", "#7C3AED", "#16A34A")
 SCORE_COLORS = {0: "#94A3B8", 1: "#F59E0B", 2: "#3B82F6", 3: "#DC2626"}
 ERR_STATES = (T.S_ERR_DL, T.S_ERR_CL, T.S_ERR_PUSH)
+WORK_STATES = (T.S_NEW, T.S_HEARING, T.S_HEARD, T.S_SCORING, T.S_PUSH)
+PERIODS = {"Hôm nay": 0, "7 ngày": 6, "30 ngày": 29, "Tất cả": None}
+PILL = {"run": ("#1D4ED8", ("#DBEAFE", "#1E3A8A")), "ok": ("#15803D", ("#DCFCE7", "#14532D")),
+        "pause": ("#64748B", ("#F1F5F9", "#334155")), "review": ("#B45309", ("#FEF3C7", "#78350F")),
+        "err": ("#B91C1C", ("#FEE2E2", "#7F1D1D")), "": ("#64748B", ("#F1F5F9", "#334155"))}
+
+
+def fmt_n(v):
+    return f"{v:,}".replace(",", ".") if isinstance(v, int) else str(v if v is not None else "")
+
+
+def in_period(rows, period):
+    """Lọc cuộc theo ngày gọi (Hôm nay / 7 ngày / 30 ngày / Tất cả)."""
+    days = PERIODS.get(period)
+    if days is None:
+        return rows
+    cut = time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))
+    return [r for r in rows if str((r.get("data") or {}).get("called_at") or r.get("updated_at") or "")[:10] >= cut]
+
+
+def camp_status(s, c, work):
+    """(trạng thái, tag màu, công đoạn) của một job tự động."""
+    t = s["total"]
+    if not c.get("enabled", True):
+        return "Tạm dừng", "pause", "Đã tạm dừng"
+    if work:
+        _m, (stt, _ph) = next(iter(work.items()))
+        return "Đang chạy", "run", f"{'Nghe' if stt == T.S_HEARING else 'Claude chấm'} {s['heard']}/{t}"
+    if not t:
+        return "Chờ robot", "", "Chưa có cuộc"
+    left = t - s["done"] - s["review"] - s["err"]
+    parts = [f"Xong {s['done']}"] + [f"{s[k]} {n}" for k, n in (("review", "chờ sếp nghe"), ("err", "lỗi")) if s[k]]
+    if left > 0:
+        return "Đang chờ máy", "run", f"Còn {left} cuộc · " + " · ".join(parts)
+    if s["review"]:
+        return "Chờ sếp nghe", "review", " · ".join(parts)
+    if s["err"]:
+        return "Có lỗi", "err", " · ".join(parts)
+    return "Xong, chờ cuộc mới", "ok", f"Xong {s['done']}/{t}"
 
 
 def call_flags(r):
@@ -32,9 +71,11 @@ def call_flags(r):
 
 def camp_stats(rows):
     out = {"total": len(rows), "heard": 0, "scored": 0, "pushed": 0, "skipped": 0, "review": 0, "err": 0,
-           "done": 0, "by_score": {0: 0, 1: 0, 2: 0, 3: 0}, "working": None}
+           "done": 0, "by_score": {0: 0, 1: 0, 2: 0, 3: 0}, "working": 0}
     for r in rows:
         f = call_flags(r)
+        if r["status"] in WORK_STATES:
+            out["working"] += 1
         for k in ("heard", "scored", "pushed", "skipped", "review", "err"):
             out[k] += 1 if f[k] else 0
         if r["status"] == T.S_DONE:
@@ -89,6 +130,169 @@ def fmt_time(s):
     return s[11:16] + " " + s[8:10] + "/" + s[5:7] if len(s) >= 16 else s
 
 
+# ----------------------------------------------------------------- Sắp xếp + lọc cho mọi bảng
+_NUM = re.compile(r"^\s*[-+]?\d[\d.,]*")
+
+
+def _sort_key(v):
+    t = str(v if v is not None else "").strip()
+    m = _NUM.match(t)
+    if m and not re.match(r"^\d{1,2}:\d{2}", t):
+        raw = m.group(0).strip()
+        try:
+            if raw.count(".") > 1 or ("." in raw and len(raw.split(".")[-1]) == 3 and "," not in raw):
+                raw = raw.replace(".", "")
+            return (0, float(raw.replace(",", ".")), "")
+        except ValueError:
+            pass
+    if t in ("", "—", "-", "–"):
+        return (2, 0, "")
+    return (1, 0, t.lower())
+
+
+def enhance_tree(tree, tk):
+    """Bấm tiêu đề cột: sắp xếp (bấm lại để đảo chiều). Chuột phải vào tiêu đề: lọc theo giá trị của cột.
+    Dùng detach/move nên không đụng dữ liệu; mã vẽ lại bảng vẫn chạy như cũ (lọc/sắp xếp tự áp lại)."""
+    if getattr(tree, "_gs", None):
+        return
+    cols = list(tree["columns"])
+    if not cols:
+        return
+    gs = {"sort": None, "filters": {}, "hidden": [], "sig": None, "head": {c: tree.heading(c, "text") for c in cols}}
+    tree._gs = gs
+    orig_delete, orig_insert = tree.delete, tree.insert
+
+    def delete(*items):
+        hid = set(gs["hidden"])
+        live = [i for i in items if i not in hid]
+        gone = [i for i in items if i in hid]
+        if live:
+            orig_delete(*live)
+        if gone:
+            orig_delete(*gone)
+            gs["hidden"] = [i for i in gs["hidden"] if i not in gone]
+        if gs["hidden"] and not tree.get_children(""):
+            orig_delete(*gs["hidden"])
+            gs["hidden"] = []
+        gs["sig"] = None
+
+    def insert(parent, index, iid=None, **kw):
+        if iid is not None and iid in gs["hidden"]:
+            orig_delete(iid)
+            gs["hidden"].remove(iid)
+        gs["sig"] = None
+        return orig_insert(parent, index, iid=iid, **kw) if iid is not None else orig_insert(parent, index, **kw)
+    tree.delete, tree.insert = delete, insert
+
+    def val(iid, c):
+        try:
+            return tree.set(iid, c)
+        except Exception:
+            return ""
+
+    def apply():
+        for iid in gs["hidden"]:
+            try:
+                tree.reattach(iid, "", "end")
+            except Exception:
+                pass
+        gs["hidden"] = []
+        items = list(tree.get_children(""))
+        if gs["filters"]:
+            keep = []
+            for iid in items:
+                if all(val(iid, c) == v for c, v in gs["filters"].items()):
+                    keep.append(iid)
+                else:
+                    tree.detach(iid)
+                    gs["hidden"].append(iid)
+            items = keep
+        if gs["sort"]:
+            c, desc = gs["sort"]
+            items.sort(key=lambda i: _sort_key(val(i, c)), reverse=desc)
+            for n, iid in enumerate(items):
+                tree.move(iid, "", n)
+        for c in cols:
+            t = gs["head"][c]
+            if gs["sort"] and gs["sort"][0] == c:
+                t += " ▾" if gs["sort"][1] else " ▴"
+            if c in gs["filters"]:
+                t += " ⏷"
+            tree.heading(c, text=t)
+        gs["sig"] = tuple(tree.get_children(""))
+        try:
+            tree.event_generate("<<TreeSorted>>")
+        except Exception:
+            pass
+
+    def sort(c):
+        cur = gs["sort"]
+        if cur and cur[0] == c and not cur[1]:
+            gs["sort"] = (c, True)
+        elif cur and cur[0] == c and cur[1]:
+            gs["sort"] = None
+        else:
+            gs["sort"] = (c, False)
+        apply()
+    for c in cols:
+        tree.heading(c, command=lambda c=c: sort(c))
+
+    def menu(e):
+        if tree.identify_region(e.x, e.y) != "heading":
+            return
+        cid = tree.identify_column(e.x)
+        try:
+            disp = list(tree["displaycolumns"])
+            disp = cols if not disp or disp[0] == "#all" else disp
+            c = disp[int(cid[1:]) - 1]
+        except Exception:
+            return
+        vals = {}
+        for iid in list(tree.get_children("")) + gs["hidden"]:
+            v = val(iid, c)
+            vals[v] = vals.get(v, 0) + 1
+        m = tk.Menu(tree, tearoff=0)
+        m.add_command(label=f"Lọc cột \"{gs['head'][c]}\":", state="disabled")
+        m.add_command(label="✓ Tất cả" if c not in gs["filters"] else "Tất cả (bỏ lọc cột này)",
+                      command=lambda: (gs["filters"].pop(c, None), apply()))
+        if gs["filters"]:
+            m.add_command(label="Bỏ lọc mọi cột", command=lambda: (gs["filters"].clear(), apply()))
+        m.add_separator()
+        for v, n in sorted(vals.items(), key=lambda kv: _sort_key(kv[0]))[:40]:
+            lab = (v if len(v) <= 50 else v[:48] + "…") or "(trống)"
+            mark = "✓ " if gs["filters"].get(c) == v else "   "
+            m.add_command(label=f"{mark}{lab}   ({n})", command=lambda v=v: (gs["filters"].__setitem__(c, v), apply()))
+        if len(vals) > 40:
+            m.add_command(label=f"… còn {len(vals) - 40} giá trị khác", state="disabled")
+        m.add_separator()
+        m.add_command(label="Sắp xếp tăng dần", command=lambda: (gs.__setitem__("sort", (c, False)), apply()))
+        m.add_command(label="Sắp xếp giảm dần", command=lambda: (gs.__setitem__("sort", (c, True)), apply()))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+    tree.bind("<Button-3>", menu, add="+")
+
+    def tick():
+        try:
+            if not tree.winfo_exists():
+                return
+            if (gs["sort"] or gs["filters"]) and tuple(tree.get_children("")) != gs["sig"]:
+                apply()
+        except Exception:
+            pass
+        tree.after(800, tick)
+    tree.after(800, tick)
+
+
+def enhance_all(widget, tk, ttk):
+    for w in widget.winfo_children():
+        if isinstance(w, ttk.Treeview):
+            enhance_tree(w, tk)
+        else:
+            enhance_all(w, tk, ttk)
+
+
 def build(G, ui):
     ctk, tk, ttk, mb = ui["ctk"], ui["tk"], ui["ttk"], ui["messagebox"]
     root, pages, show, F, card, title, q = ui["root"], ui["pages"], ui["show"], ui["F"], ui["card"], ui["title"], ui["q"]
@@ -96,7 +300,7 @@ def build(G, ui):
     auto = ui.get("auto") or {}
     gui_fn, st_main = ui["gui_fn"], ui["st"]
     hub = {"calls": [], "camps": {}, "crm": {}, "robot": {}, "rules": {}, "at": 0, "err": "", "stage": "",
-           "busy": False, "file_prog": {}}
+           "busy": False, "file_prog": {}, "camps_all": {}}
     view = {"camp": None, "filter": "Tất cả", "search": "", "focus": None, "mode": "camp"}
 
     def bg(work, done=None, err=None):
@@ -144,7 +348,9 @@ def build(G, ui):
         def ok(res):
             rows, kv, prog = res
             hub.update(calls=rows, at=time.time(), err="", busy=False, file_prog=prog,
-                       camps=(kv.get("campaigns") or ({}, 0))[0] or {},
+                       camps={k: c for k, c in ((kv.get("campaigns") or ({}, 0))[0] or {}).items()
+                              if isinstance(c, dict) and not c.get("deleted")},
+                       camps_all=(kv.get("campaigns") or ({}, 0))[0] or {},
                        crm=norm_crm((kv.get("crm_files") or ({}, 0))[0]),
                        robot=(kv.get("robot") or ({}, 0))[0] or {},
                        rules=(kv.get("rules") or ({}, 0))[0] or {})
@@ -156,6 +362,14 @@ def build(G, ui):
             hub.update(err=str(e), busy=False)
             redraw()
         bg(work, ok, fail)
+
+    def file_prog(it):
+        d, t = hub["file_prog"].get(it["path"], (0, 0))
+        if not t:
+            m_ = re.search(r"(\d+)\s*/\s*(\d+)", it.get("status", ""))
+            if m_:
+                d, t = int(m_.group(1)), int(m_.group(2))
+        return d, t
 
     def rows_of(cid=None):
         return [r for r in hub["calls"] if cid is None or r["campaign_id"] == cid]
@@ -179,101 +393,273 @@ def build(G, ui):
     # ================================================= Thanh bên mới
     # ghiam2text.py đã tạo nút cho overview/jobs/review/settings; ở đây chỉ dựng nội dung trang.
 
-    # ================================================= Trang TỔNG QUAN
+    # ================================================= Trang TỔNG QUAN (dạng bảng)
     pg_o = pages["overview"]
-    title(pg_o, "Tổng quan", "Mỗi thẻ là một chiến dịch tự động và file Sheet CRM nó đẩy vào. Số liệu chung 2 máy; "
-          "phân bố điểm trên Sheet đọc lại từ chính Google Sheet (bấm 📊 ở thẻ để cập nhật).")
+    oh = ctk.CTkFrame(pg_o, fg_color="transparent")
+    oh.pack(fill="x", padx=28, pady=(22, 6))
+    obox = ctk.CTkFrame(oh, fg_color="transparent")
+    obox.pack(side="left", fill="x", expand=True)
+    ctk.CTkLabel(obox, text="Tổng quan", font=F(24, "bold"), anchor="w").pack(fill="x")
+    ctk.CTkLabel(obox, text="Số liệu chung 2 máy. Bấm một dòng để mở chi tiết job, bấm tiêu đề cột để sắp xếp.",
+                 font=F(13), text_color=MUTED, anchor="w").pack(fill="x")
+    o_upd = ctk.CTkLabel(oh, text="", font=F(11), text_color=MUTED, cursor="hand2")
+    o_upd.pack(side="right", padx=(10, 0))
+    o_upd.bind("<Button-1>", lambda _e: refresh(force=True))
+    period = tk.StringVar(value="Tất cả")
+    ctk.CTkSegmentedButton(oh, values=list(PERIODS), variable=period, font=F(12),
+                           command=lambda _v: draw_overview()).pack(side="right")
     o_scroll = ctk.CTkScrollableFrame(pg_o, fg_color="transparent")
     o_scroll.pack(fill="both", expand=True, padx=20, pady=(0, 10))
-    o_scroll.grid_columnconfigure((0, 1), weight=1, uniform="c")
-    o_widgets = []
+    kpi_row = ctk.CTkFrame(o_scroll, fg_color="transparent")
+    kpi_row.pack(fill="x", padx=8, pady=(4, 8))
+    kpi_row.grid_columnconfigure(tuple(range(5)), weight=1, uniform="k")
+    kpis = []
+    for i in range(5):
+        kc = card(kpi_row)
+        kc.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+        l1 = ctk.CTkLabel(kc, text="", font=F(11), text_color=MUTED, anchor="w")
+        l1.pack(fill="x", padx=14, pady=(10, 0))
+        l2 = ctk.CTkLabel(kc, text="", font=F(24, "bold"), anchor="w")
+        l2.pack(fill="x", padx=14)
+        l3 = ctk.CTkLabel(kc, text="", font=F(11), text_color=MUTED, anchor="w", justify="left", wraplength=220)
+        l3.pack(fill="x", padx=14, pady=(0, 10))
+        kpis.append((l1, l2, l3))
+    camp_card = card(o_scroll)
+    camp_card.pack(fill="x", padx=8, pady=(0, 8))
+    ch = ctk.CTkFrame(camp_card, fg_color="transparent")
+    ch.pack(fill="x", padx=14, pady=(10, 4))
+    ctk.CTkLabel(ch, text="Theo chiến dịch", font=F(14, "bold")).pack(side="left")
+    for txt, col in (("Lỗi", "#DC2626"), ("Đang làm", "#3B82F6"), ("Chờ sếp nghe", "#F59E0B"),
+                     ("Bỏ (0 điểm/lọc)", "#CBD5E1"), ("Đã đẩy", "#16A34A")):
+        ctk.CTkLabel(ch, text=txt, font=F(11), text_color=MUTED).pack(side="right", padx=(2, 10))
+        ctk.CTkLabel(ch, text="■", font=F(13), text_color=col).pack(side="right")
+    camp_grid = ctk.CTkFrame(camp_card, fg_color="transparent")
+    camp_grid.pack(fill="x", padx=14, pady=(0, 12))
+    low = ctk.CTkFrame(o_scroll, fg_color="transparent")
+    low.pack(fill="x", padx=8, pady=(0, 8))
+    low.grid_columnconfigure(0, weight=2)
+    low.grid_columnconfigure(1, weight=1)
+    crm_card = card(low)
+    crm_card.grid(row=0, column=0, sticky="nsew")
+    file_card = card(low)
+    file_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+    crh = ctk.CTkFrame(crm_card, fg_color="transparent")
+    crh.pack(fill="x", padx=14, pady=(10, 4))
+    ctk.CTkLabel(crh, text="Theo file Sheet CRM", font=F(14, "bold")).pack(side="left")
+    ctk.CTkButton(crh, text="📊 Đọc lại tất cả", width=130, height=28, font=F(12), fg_color="#7C3AED",
+                  hover_color="#6D28D9", command=lambda: read_all_sheets()).pack(side="right")
+    ctk.CTkLabel(crh, text="đọc lại từ chính Google Sheet", font=F(11), text_color=MUTED).pack(side="right", padx=8)
 
-    def bar_row(parent, label, v, t, color):
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=2)
-        ctk.CTkLabel(row, text=label, font=F(12), width=130, anchor="w").pack(side="left")
-        pb = ctk.CTkProgressBar(row, height=10, progress_color=color)
-        pb.pack(side="left", fill="x", expand=True, padx=8)
-        pb.set(v / t if t else 0)
-        ctk.CTkLabel(row, text=f"{v}/{t}", font=F(12, "bold"), width=70, anchor="e").pack(side="left")
+    def small_tree(parent, cols, height=4):
+        box = tk.Frame(parent, bd=0, highlightthickness=0)
+        box.pack(fill="x", padx=14, pady=(0, 12))
+        tv = ttk.Treeview(box, columns=[c for c, _, _, _ in cols], show="headings", style="G.Treeview",
+                          height=height, selectmode="browse")
+        for c, txt, w, anc in cols:
+            tv.heading(c, text=txt, anchor=anc)
+            tv.column(c, width=w, minwidth=40, anchor=anc, stretch=(anc == "w"))
+        tv.pack(fill="x")
+        return tv
+    crm_tree = small_tree(crm_card, [("name", "File CRM", 240, "w"), ("total", "Tổng dòng", 85, "e"),
+                                     ("s3", "3đ", 50, "e"), ("s2", "2đ", 50, "e"), ("s1", "1đ", 50, "e"),
+                                     ("s0", "0đ", 50, "e"), ("blank", "Chưa chấm", 90, "e"), ("at", "Đọc lúc", 90, "e")])
+    crm_tree.bind("<Double-1>", lambda _e: crm_tree.selection() and open_sheet(crm_tree.selection()[0]))
+    ctk.CTkLabel(file_card, text="Job file Excel", font=F(14, "bold"), anchor="w").pack(fill="x", padx=14,
+                                                                                     pady=(14, 8))
+    file_tree = small_tree(file_card, [("name", "File", 200, "w"), ("prog", "Xong", 80, "e"),
+                                       ("st", "Trạng thái", 110, "w")])
+    file_tree.bind("<Double-1>", lambda _e: file_tree.selection() and open_file_job(file_tree.selection()[0]))
+    o_sort = {"key": "total", "desc": True}
+    COLS = [("name", "Chiến dịch", "w", 4), ("status", "Trạng thái", "w", 2), ("total", "Kéo về", "e", 1),
+            ("bar", "Tiến độ", "w", 3), ("review", "Chờ nghe", "e", 1), ("err", "Lỗi", "e", 1),
+            ("s3", "3đ", "e", 1), ("s2", "2đ", "e", 1), ("s1", "1đ", "e", 1), ("s0", "0đ", "e", 1),
+            ("pot", "Tiềm năng", "e", 1), ("last", "Mới nhất", "w", 2)]
+
+    def stack_bar(parent, s, w=170):
+        cv = tk.Canvas(parent, width=w, height=10, highlightthickness=0, bd=0,
+                       bg="#FFFFFF" if ctk.get_appearance_mode() != "Dark" else "#1E293B")
+        cv.create_rectangle(0, 0, w, 10, fill="#E2E8F0", width=0)
+        t = s["total"]
+        if t:
+            x = 0
+            for k, col in (("pushed", "#16A34A"), ("skipped", "#CBD5E1"), ("review", "#F59E0B"),
+                           ("working", "#3B82F6"), ("err", "#DC2626")):
+                dx = w * s[k] / t
+                if dx:
+                    cv.create_rectangle(x, 0, x + dx, 10, fill=col, width=0)
+                x += dx
+        return cv
+
+    def ov_rows():
+        out = []
+        for cid, c in hub["camps"].items():
+            rows = in_period(rows_of(cid), period.get())
+            s = camp_stats(rows)
+            work = other_working(rows)
+            status, tag, stage = camp_status(s, c, work)
+            scored = s["scored"]
+            pot = (s["by_score"].get(2, 0) + s["by_score"].get(3, 0)) / scored if scored else None
+            newest = max(((r.get("data") or {}).get("called_at") or "" for r in rows), default="")
+            out.append(dict(cid=cid, c=c, s=s, status=status, tag=tag, name=c.get("name") or cid, total=s["total"],
+                            review=s["review"], err=s["err"], s3=s["by_score"].get(3, 0), s2=s["by_score"].get(2, 0),
+                            s1=s["by_score"].get(1, 0), s0=s["by_score"].get(0, 0), pot=pot, last=newest,
+                            bar=s["pushed"] / s["total"] if s["total"] else 0))
+        k, desc = o_sort["key"], o_sort["desc"]
+        out.sort(key=lambda r: (r[k] is None, r[k] if r[k] is not None else 0) if k != "name" else (r["name"].lower(),),
+                 reverse=desc and k != "name")
+        return out
+
+    def sort_by(k):
+        if k == "status":
+            return
+        o_sort.update(key=k, desc=not o_sort["desc"] if o_sort["key"] == k else k != "name")
+        draw_overview()
 
     def draw_overview():
-        for w in o_widgets:
+        for w in camp_grid.winfo_children():
             w.destroy()
-        o_widgets.clear()
-        camps = hub["camps"]
-        if hub["err"] and not camps:
-            w = ctk.CTkLabel(o_scroll, text=f"Chưa đọc được dữ liệu: {hub['err']}", font=F(13), text_color="#DC2626")
-            w.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=8)
-            o_widgets.append(w)
-            return
-        if not camps:
-            w = ctk.CTkLabel(o_scroll, text="Chưa có chiến dịch tự động nào. Vào Công việc › ＋ Thêm chiến dịch tự động.",
-                             font=F(13), text_color=MUTED)
-            w.grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=8)
-            o_widgets.append(w)
-        tot = {"total": 0, "pushed": 0, "s3": 0, "review": 0, "err": 0}
-        for i, (cid, c) in enumerate(sorted(camps.items(), key=lambda kv: kv[1].get("name", ""))):
-            s = camp_stats(rows_of(cid))
-            for k in ("total", "pushed", "review", "err"):
+        o_upd.configure(text=(f"Cập nhật {time.strftime('%H:%M', time.localtime(hub['at']))} ⟳" if hub["at"] else
+                              "Đang đọc dữ liệu..."))
+        for i, (_c, txt, anc, wt) in enumerate(COLS):
+            camp_grid.grid_columnconfigure(i, weight=wt)
+            arrow = (" ▾" if o_sort["desc"] else " ▴") if o_sort["key"] == _c else ""
+            h = ctk.CTkLabel(camp_grid, text=f"  {txt}{arrow}  ", font=F(12, "bold"), anchor=anc, cursor="hand2",
+                             fg_color=("#E2E8F0", "#334155"), corner_radius=0, height=30)
+            h.grid(row=0, column=i, sticky="ew")
+            h.bind("<Button-1>", lambda _e, k=_c: sort_by(k))
+        rows = ov_rows()
+        if hub["err"] and not hub["camps"]:
+            ctk.CTkLabel(camp_grid, text=f"Chưa đọc được dữ liệu: {hub['err']}", font=F(13),
+                         text_color="#DC2626").grid(row=1, column=0, columnspan=len(COLS), sticky="w", pady=8)
+        elif not rows:
+            ctk.CTkLabel(camp_grid, text="Chưa có chiến dịch tự động nào. Vào Công việc › ＋ Thêm chiến dịch tự động.",
+                         font=F(13), text_color=MUTED).grid(row=1, column=0, columnspan=len(COLS), sticky="w", pady=8)
+        tot = {k: 0 for k in ("total", "pushed", "skipped", "review", "working", "err", "scored", "s3", "s2", "s1",
+                              "s0")}
+        for n, r in enumerate(rows, start=1):
+            s = r["s"]
+            for k in ("total", "pushed", "skipped", "review", "working", "err", "scored"):
                 tot[k] += s[k]
-            tot["s3"] += s["by_score"].get(3, 0)
-            cd = card(o_scroll)
-            cd.grid(row=i // 2, column=i % 2, sticky="nsew", padx=8, pady=8)
-            o_widgets.append(cd)
-            head = ctk.CTkFrame(cd, fg_color="transparent")
-            head.pack(fill="x", padx=16, pady=(14, 0))
-            ctk.CTkLabel(head, text=c.get("name") or cid, font=F(15, "bold"), anchor="w").pack(side="left")
-            if not c.get("enabled", True):
-                pill, col = "Tạm dừng", "#B91C1C"
-            elif s["total"] and s["done"] + s["review"] + s["err"] >= s["total"]:
-                pill, col = "Xong, chờ cuộc mới", "#15803D"
-            elif s["total"]:
-                pill, col = "Đang xử lý", "#1D4ED8"
-            else:
-                pill, col = "Chờ robot", "#64748B"
-            ctk.CTkLabel(head, text=pill, font=F(11, "bold"), text_color=col).pack(side="right")
-            ctk.CTkLabel(cd, text=f"📄 {sheet_name(c.get('sheet_id'))} · tab {c.get('tab') or 'Leads'}", font=F(11),
-                         text_color=MUTED, anchor="w").pack(fill="x", padx=16, pady=(0, 6))
-            t = s["total"]
-            bar_row(cd, "Kéo về", t, t, STEP_COLORS[0])
-            bar_row(cd, "Đã nghe", s["heard"], t, STEP_COLORS[1])
-            bar_row(cd, "Claude đã chấm", s["scored"], t, STEP_COLORS[2])
-            bar_row(cd, "Đã đẩy lên Sheet", s["pushed"], t, STEP_COLORS[3])
-            ctk.CTkLabel(cd, text=f"⏳ Chờ sếp nghe: {s['review']}   ⚠ Lỗi: {s['err']}   ⊘ Bỏ (không đẩy): {s['skipped']}",
-                         font=F(12), anchor="w").pack(fill="x", padx=16, pady=(6, 0))
-            ctk.CTkLabel(cd, text="Claude chấm: " + "   ".join(f"{k} điểm: {v}" for k, v in sorted(s["by_score"].items())),
-                         font=F(12), anchor="w").pack(fill="x", padx=16)
-            fs = (hub["crm"].get("files") or {}).get(c.get("sheet_id") or "", {}).get("stats") or {}
-            by = fs.get("by_score") or {}
-            sheet_txt = ("Trên Sheet: " + "  ".join(f"{k}: {by.get(k, 0)}" for k in ("0", "1", "2", "3")) +
-                         f"  · tổng {fs.get('total', 0)} dòng") if fs else "Trên Sheet: chưa đọc (bấm 📊)"
-            ctk.CTkLabel(cd, text=sheet_txt, font=F(12), text_color=MUTED, anchor="w").pack(fill="x", padx=16)
-            ctk.CTkLabel(cd, text=robot_times(), font=F(11), text_color=MUTED, anchor="w").pack(fill="x", padx=16)
-            bb = ctk.CTkFrame(cd, fg_color="transparent")
-            bb.pack(fill="x", padx=16, pady=(6, 14))
-            ctk.CTkButton(bb, text="Xem chi tiết", width=110, height=30, font=F(12, "bold"),
-                          command=lambda cid=cid: open_detail(cid)).pack(side="left")
-            ctk.CTkButton(bb, text="↗ Mở Sheet", width=100, height=30, font=F(12), fg_color="#475569",
-                          command=lambda c=c: open_sheet(c.get("sheet_id"))).pack(side="left", padx=6)
-            ctk.CTkButton(bb, text="📊 Đọc lại Sheet", width=120, height=30, font=F(12), fg_color="#7C3AED",
-                          command=lambda c=c: read_sheet_stats(c)).pack(side="left")
-        n = (len(camps) + 1) // 2
-        tc = card(o_scroll)
-        tc.grid(row=n, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
-        o_widgets.append(tc)
-        ctk.CTkLabel(tc, text="Tất cả chiến dịch tự động", font=F(14, "bold"), anchor="w").pack(fill="x", padx=16,
-                                                                                             pady=(12, 4))
-        row = ctk.CTkFrame(tc, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=(0, 14))
-        files = st_main.get("queue") or []
-        for lbl, v, col in (("Kéo về", tot["total"], None), ("Đã đẩy lên Sheet", tot["pushed"], "#16A34A"),
-                            ("Khách điểm 3", tot["s3"], "#DC2626"), ("Chờ sếp nghe", tot["review"], "#F59E0B"),
-                            ("Lỗi cần xem", tot["err"], None), ("Job file", len(files), None)):
-            b = ctk.CTkFrame(row, fg_color="transparent")
-            b.pack(side="left", padx=(0, 36))
-            ctk.CTkLabel(b, text=lbl, font=F(11), text_color=MUTED, anchor="w").pack(anchor="w")
-            ctk.CTkLabel(b, text=str(v), font=F(22, "bold"), text_color=col, anchor="w").pack(anchor="w")
+            for k in ("s3", "s2", "s1", "s0"):
+                tot[k] += r[k]
+            cells = []
+            nm = ctk.CTkFrame(camp_grid, fg_color="transparent")
+            ctk.CTkLabel(nm, text=r["name"], font=F(13, "bold"), anchor="w").pack(fill="x")
+            ctk.CTkLabel(nm, text=f"📄 {sheet_name(r['c'].get('sheet_id'))} · {r['c'].get('tab') or 'Leads'}",
+                         font=F(11), text_color=MUTED, anchor="w").pack(fill="x")
+            cells.append(nm)
+            fg, bgc = PILL.get(r["tag"], PILL[""])
+            cells.append(ctk.CTkLabel(camp_grid, text=" " + r["status"] + " ", font=F(11, "bold"), text_color=fg,
+                                      fg_color=bgc, corner_radius=10, anchor="w"))
+            cells.append(num(r["total"]))
+            bx = ctk.CTkFrame(camp_grid, fg_color="transparent")
+            stack_bar(bx, s).pack(anchor="w", pady=(4, 0))
+            cap = [f"{s['pushed']} đẩy"] + [f"{s[k]} {t}" for k, t in (("skipped", "bỏ"), ("review", "chờ nghe"),
+                                                                       ("working", "đang làm"), ("err", "lỗi")) if s[k]]
+            ctk.CTkLabel(bx, text=" · ".join(cap) if s["total"] else "chưa có cuộc", font=F(11), text_color=MUTED,
+                         anchor="w").pack(fill="x")
+            cells.append(bx)
+            cells.append(num(r["review"], "#B45309" if r["review"] else None))
+            cells.append(num(r["err"], "#DC2626" if r["err"] else None))
+            cells.append(num(r["s3"], "#DC2626" if r["s3"] else None))
+            cells += [num(r["s2"]), num(r["s1"]), num(r["s0"])]
+            cells.append(num("—" if r["pot"] is None else f"{round(r['pot'] * 100)}%"))
+            cells.append(ctk.CTkLabel(camp_grid, text=fmt_time(r["last"]) or "—", font=F(12), anchor="w"))
+            for i, w in enumerate(cells):
+                w.grid(row=n, column=i, sticky="w" if i == 1 else "ew", padx=8, pady=6)
+                for ww in [w] + list(w.winfo_children()):
+                    ww.bind("<Button-1>", lambda _e, cid=r["cid"]: open_detail(cid))
+                    try:
+                        ww.configure(cursor="hand2")
+                    except Exception:
+                        pass
+            ctk.CTkFrame(camp_grid, height=1, fg_color=("#EEF2F6", "#334155")).grid(
+                row=n, column=0, columnspan=len(COLS), sticky="sew")
+        if len(rows) > 1:
+            n = len(rows) + 1
+            tcells = [ctk.CTkLabel(camp_grid, text=f"Tổng {len(rows)} chiến dịch", font=F(13, "bold"), anchor="w"),
+                      ctk.CTkLabel(camp_grid, text=""), num(tot["total"], bold=True)]
+            bx = ctk.CTkFrame(camp_grid, fg_color="transparent")
+            stack_bar(bx, tot).pack(anchor="w")
+            tcells.append(bx)
+            tcells += [num(tot["review"], bold=True), num(tot["err"], bold=True), num(tot["s3"], bold=True),
+                       num(tot["s2"], bold=True), num(tot["s1"], bold=True), num(tot["s0"], bold=True),
+                       num(f"{round((tot['s2'] + tot['s3']) * 100 / tot['scored'])}%" if tot["scored"] else "—",
+                           bold=True)]
+            for i, w in enumerate(tcells):
+                w.grid(row=n, column=i, sticky="ew", padx=8, pady=(8, 4))
+        # ô số tổng
+        all_rows = in_period(rows_of(None), period.get())
+        live = [r for r in all_rows if r["campaign_id"] in hub["camps"]]
+        st_ = camp_stats(live)
+        today = time.strftime("%Y-%m-%d")
+        n_today = sum(1 for r in live if str((r.get("data") or {}).get("called_at") or "")[:10] == today)
+        rv = [r for r in live if r["status"] == T.S_REVIEW]
+        oldest = min((str(r.get("updated_at") or "") for r in rv), default="")
+        pot = st_["by_score"].get(2, 0) + st_["by_score"].get(3, 0)
+        errs = [r["status"] for r in live if r["status"] in ERR_STATES]
+        vals = [("Cuộc kéo về", st_["total"], None, f"+{n_today} hôm nay"),
+                ("Đã đẩy lên Sheet", st_["pushed"], "#16A34A",
+                 f"{round(st_['pushed'] * 100 / st_['total']) if st_['total'] else 0}% số cuộc · "
+                 f"{st_['skipped']} cuộc bỏ theo quy tắc"),
+                ("Chờ sếp nghe", st_["review"], "#D97706",
+                 f"cũ nhất {fmt_time(oldest)}" if oldest else "không có cuộc nào"),
+                ("Khách tiềm năng (2–3 điểm)", pot, "#DC2626",
+                 f"{round(pot * 100 / st_['scored']) if st_['scored'] else 0}% số cuộc đã chấm · "
+                 f"3 điểm: {st_['by_score'].get(3, 0)}"),
+                ("Lỗi cần xem", len(errs), None,
+                 " · ".join(f"{errs.count(x)} {x.lower()}" for x in ERR_STATES if errs.count(x)) or "không có lỗi")]
+        for (l1, l2, l3), (a_, b_, c_, d_) in zip(kpis, vals):
+            l1.configure(text=a_)
+            l2.configure(text=str(b_), text_color=c_ or ("#0F172A", "#E2E8F0"))
+            l3.configure(text=d_)
+        # bảng file CRM
+        crm_tree.delete(*crm_tree.get_children())
+        for sid, f in sorted((hub["crm"].get("files") or {}).items(), key=lambda kv: kv[1].get("name", "")):
+            stt = f.get("stats") or {}
+            by = stt.get("by_score") or {}
+            crm_tree.insert("", "end", iid=sid, values=(
+                f.get("name") or sid, fmt_n(stt.get("total")) if stt else "chưa đọc",
+                *(fmt_n(by.get(k, 0)) if stt else "" for k in ("3", "2", "1", "0")),
+                fmt_n(by.get("(trống)", 0)) if stt else "", fmt_time(f.get("stats_at")) if stt else ""))
+        crm_tree.configure(height=max(2, min(8, len(crm_tree.get_children()))))
+        file_tree.delete(*file_tree.get_children())
+        for it in st_main.get("queue") or []:
+            d, t = file_prog(it)
+            stt = it.get("status", "Chờ")
+            file_tree.insert("", "end", iid=it["path"], values=(os.path.basename(it["path"]), f"{d}/{t}" if t else "—",
+                                                                stt.split(" (")[0].rstrip(". ") or "Chờ"))
+        file_tree.configure(height=max(2, min(8, len(file_tree.get_children()))))
+
+    def num(v, color=None, bold=False):
+        return ctk.CTkLabel(camp_grid, text=fmt_n(v) if isinstance(v, int) else str(v),
+                            font=F(13, "bold") if (bold or color) else F(13), text_color=color, anchor="e")
+
+    def read_all_sheets():
+        files = dict(hub["crm"].get("files") or {})
+        if not files:
+            return
+        o_upd.configure(text=f"Đang đọc {len(files)} Sheet...")
+
+        def work():
+            store = G.auto_store()
+            res = {}
+            for sid, f in files.items():
+                if f.get("missing"):
+                    continue
+                try:
+                    res[sid] = store.crm_stats(sid, f.get("tab") or "Leads")
+                except Exception:
+                    pass
+
+            def fn(v):
+                for sid, stt in res.items():
+                    if sid in v["files"]:
+                        v["files"][sid] = dict(v["files"][sid], stats=stt, stats_at=T.now_iso())
+                return v
+            return T.update_crm_files(store, fn)
+        bg(work, lambda v: (hub.update(crm=norm_crm(v)), redraw()),
+           lambda e: mb.showwarning("Đọc Sheet", f"Chưa đọc được Sheet: {e}"))
 
     def open_sheet(sid):
         if sid:
@@ -316,15 +702,25 @@ def build(G, ui):
     j_filter = tk.StringVar(value="Tất cả")
     j_seg = ctk.CTkSegmentedButton(pg_j, values=["Tất cả", "Đang chạy", "Tự động", "Import file", "Xong"],
                                    variable=j_filter, font=F(12), command=lambda _v: draw_jobs())
-    j_seg.pack(anchor="w", padx=28, pady=(4, 8))
+    j_bar = ctk.CTkFrame(pg_j, fg_color="transparent")
+    j_bar.pack(fill="x", padx=28, pady=(4, 8))
+    j_seg.pack(in_=j_bar, side="left")
+    j_seg.lift(j_bar)
+    j_sel = ctk.CTkFrame(j_bar, fg_color=("#FEF2F2", "#450A0A"), corner_radius=8)
+    j_sel_lbl = ctk.CTkLabel(j_sel, text="", font=F(12, "bold"), text_color=("#B91C1C", "#FCA5A5"))
+    j_sel_lbl.pack(side="left", padx=(10, 6), pady=4)
+    ctk.CTkButton(j_sel, text="🗑 Xoá job", width=90, height=28, font=F(12, "bold"), fg_color="#DC2626",
+                  hover_color="#B91C1C", command=lambda: delete_jobs(list(jtree.selection()))).pack(side="left",
+                                                                                                   padx=(0, 6), pady=4)
+    ctk.CTkLabel(j_bar, text="Giữ Ctrl/Shift để chọn nhiều job", font=F(11), text_color=MUTED).pack(side="right")
     jc = card(pg_j)
     jc.pack(fill="both", expand=True, padx=28, pady=(0, 8))
     jbox = tk.Frame(jc, bd=0, highlightthickness=0)
     jbox.pack(fill="both", expand=True, padx=12, pady=12)
     jtree = ttk.Treeview(jbox, columns=("type", "name", "machine", "stage", "prog", "status", "upd"), show="headings",
-                         style="G.Treeview", selectmode="browse", height=8)
+                         style="G.Treeview", selectmode="extended", height=8)
     for col, txt, w in (("type", "Loại", 90), ("name", "Tên job", 200), ("machine", "Máy đang làm", 150),
-                        ("stage", "Công đoạn", 150), ("prog", "Tiến độ", 120), ("status", "Trạng thái", 95),
+                        ("stage", "Công đoạn", 150), ("prog", "Tiến độ", 150), ("status", "Trạng thái", 95),
                         ("upd", "Cập nhật", 55)):
         jtree.heading(col, text=txt, anchor="w")
         jtree.column(col, width=w, minwidth=50, anchor="w", stretch=(col == "stage"))
@@ -359,27 +755,12 @@ def build(G, ui):
             s = camp_stats(rows)
             work = other_working(rows)
             mach = ", ".join(work) or "—"
-            if not c.get("enabled", True):
-                status, tag, stage = "Tạm dừng", "pause", "Đã tạm dừng"
-            elif work:
-                m, (stt, ph) = next(iter(work.items()))
-                status, tag = "Đang chạy", "run"
-                stage = f"{'Nghe' if stt == T.S_HEARING else 'Claude chấm'} {s['heard']}/{s['total']}"
-            elif s["total"] and s["done"] + s["review"] + s["err"] >= s["total"]:
-                status, tag, stage = "Chờ cuộc mới", "ok", f"Xong {s['done']}/{s['total']}"
-            elif s["total"]:
-                status, tag, stage = "Đang chờ máy", "run", f"Còn {s['total'] - s['done'] - s['review']} cuộc"
-            else:
-                status, tag, stage = "Chờ robot", "", robot_times()
+            status, tag, stage = camp_status(s, c, work)
             out.append(("auto:" + cid, "Tự động", c.get("name") or cid, mach, stage,
-                        bar_text(s["done"] + s["review"], s["total"]), status, tag, s, c))
+                        bar_text(s["done"], s["total"]), status, tag, s, c))
         for it in st_main.get("queue") or []:
-            d, t = hub["file_prog"].get(it["path"], (0, 0))
+            d, t = file_prog(it)
             stt = it.get("status", "Chờ")
-            if not t:
-                m_ = re.search(r"(\d+)\s*/\s*(\d+)", stt)
-                if m_:
-                    d, t = int(m_.group(1)), int(m_.group(2))
             if it.get("remote") and not stt.startswith("Đang"):
                 stt = it["remote"]
             running = bool(st_main.get("running")) and stt.startswith("Đang chạy")
@@ -422,6 +803,11 @@ def build(G, ui):
         for w in jdet.winfo_children():
             w.destroy()
         s_ = jtree.selection()
+        if len(s_) > 1:
+            j_sel_lbl.configure(text=f"Đã chọn {len(s_)} job:")
+            j_sel.pack(side="right", padx=(0, 10))
+        else:
+            j_sel.pack_forget()
         if not s_ or s_[0] not in jobs_index:
             ctk.CTkLabel(jdet, text="Chọn một job ở bảng trên để xem các công đoạn.", font=F(12),
                          text_color=MUTED).pack(anchor="w", padx=16, pady=14)
@@ -434,6 +820,10 @@ def build(G, ui):
             cid = iid[5:]
             ctk.CTkLabel(head, text=f"   Tự động · Sheet {sheet_name(obj.get('sheet_id'))}", font=F(12),
                          text_color=MUTED).pack(side="left")
+            ctk.CTkButton(head, text="🗑 Xoá job", width=100, height=32, font=F(12, "bold"),
+                          fg_color="transparent", border_width=1, border_color="#DC2626", text_color="#DC2626",
+                          hover_color=("#FEE2E2", "#450A0A"), command=lambda: delete_jobs([iid])).pack(side="right",
+                                                                                                    padx=(6, 0))
             for txt, fn, col in (("📋 Chi tiết", lambda: open_detail(cid), ACCENT),
                                  ("✎ Cài đặt job", lambda: auto["edit_campaign"](cid), "#475569"),
                                  ("⟳ Robot kéo ngay", lambda: auto["robot_now"](), "#475569"),
@@ -454,6 +844,10 @@ def build(G, ui):
             it = obj
             ctk.CTkLabel(head, text=f"   Import file · {it.get('script') or 'không kịch bản'}", font=F(12),
                          text_color=MUTED).pack(side="left")
+            ctk.CTkButton(head, text="🗑 Xoá job", width=100, height=32, font=F(12, "bold"),
+                          fg_color="transparent", border_width=1, border_color="#DC2626", text_color="#DC2626",
+                          hover_color=("#FEE2E2", "#450A0A"), command=lambda: delete_jobs([iid])).pack(side="right",
+                                                                                                    padx=(6, 0))
             ctk.CTkButton(head, text="📋 Mở job (kết quả, nghe, sửa)", width=210, height=32, font=F(12, "bold"),
                           command=lambda: open_file_job(it["path"])).pack(side="right")
             boxes = ctk.CTkFrame(jdet, fg_color="transparent")
@@ -497,11 +891,100 @@ def build(G, ui):
         else:
             open_file_job(s_[0][5:])
     jtree.bind("<Double-1>", on_job_double)
+    jtree.bind("<Delete>", lambda _e: delete_jobs(list(jtree.selection())))
 
     def open_file_job(path):
         show("run")
         if "select_job" in gui_fn:
             gui_fn["select_job"](path)
+
+    def delete_jobs(iids):
+        iids = [i for i in iids if i in jobs_index]
+        if not iids:
+            return
+        autos = [i[5:] for i in iids if i.startswith("auto:")]
+        files = [i[5:] for i in iids if i.startswith("file:")]
+        names = [jobs_index[i][2] for i in iids]
+        n_calls = sum(len(rows_of(c)) for c in autos)
+        n_unpushed = sum(1 for c in autos for r in rows_of(c) if r["status"] != T.S_DONE)
+        win = ctk.CTkToplevel(root)
+        win.title("Xoá job")
+        win.transient(root)
+        win.resizable(False, False)
+        title_ = f'🗑 Xoá job "{names[0]}"?' if len(names) == 1 else f"🗑 Xoá {len(names)} job?"
+        ctk.CTkLabel(win, text=title_, font=F(17, "bold"), anchor="w", wraplength=480, justify="left").pack(
+            fill="x", padx=22, pady=(18, 4))
+        if len(names) > 1:
+            ctk.CTkLabel(win, text=" · ".join(names), font=F(12), text_color=MUTED, anchor="w", wraplength=480,
+                         justify="left").pack(fill="x", padx=22)
+        mode = tk.StringVar(value="keep")
+        if autos:
+            ctk.CTkLabel(win, text="Robot thôi kéo cuộc mới của chiến dịch này trên cả 2 máy. Dòng đã đẩy lên Google "
+                                   "Sheet giữ nguyên, không bị xoá.", font=F(12), text_color=MUTED, anchor="w",
+                         wraplength=480, justify="left").pack(fill="x", padx=22, pady=(4, 6))
+            ctk.CTkRadioButton(win, text=f"Chỉ xoá job, giữ dữ liệu cuộc {T.DELETED_KEEP_DAYS} ngày (tự dọn sau đó)",
+                               variable=mode, value="keep", font=F(13)).pack(anchor="w", padx=22, pady=4)
+            ctk.CTkRadioButton(win, text=f"Xoá job và {n_calls} cuộc trên n8n ({n_unpushed} cuộc chưa đẩy). "
+                                         "Không lấy lại được.", variable=mode, value="purge", font=F(13),
+                               fg_color="#DC2626").pack(anchor="w", padx=22, pady=4)
+        if files:
+            ctk.CTkLabel(win, text="Job file Excel: bỏ khỏi danh sách (cả máy kia). File Excel gốc và file "
+                                   "_text.xlsx trên máy giữ nguyên.", font=F(12), text_color=MUTED, anchor="w",
+                         wraplength=480, justify="left").pack(fill="x", padx=22, pady=(8, 0))
+        msg = ctk.CTkLabel(win, text="", font=F(12), text_color="#DC2626")
+        msg.pack(fill="x", padx=22)
+        bb = ctk.CTkFrame(win, fg_color="transparent")
+        bb.pack(fill="x", padx=22, pady=(10, 18))
+
+        def go():
+            purge = mode.get() == "purge"
+            for p_ in files:
+                if "remove_job" in gui_fn:
+                    gui_fn["remove_job"](p_, True)
+            if not autos:
+                win.destroy()
+                redraw()
+                return
+            del_btn.configure(state="disabled", text="Đang xoá...")
+            store = G.auto_store()
+
+            def work():
+                return sum(T.delete_campaign(store, c, purge) for c in autos)
+
+            def ok(n):
+                win.destroy()
+                flash_jobs(f"✓ Đã xoá {len(names)} job" + (f", {n} cuộc trên n8n." if purge else
+                                                           f". Dữ liệu cuộc giữ {T.DELETED_KEEP_DAYS} ngày."))
+                refresh(force=True)
+                if auto.get("refresh"):
+                    auto["refresh"]()
+
+            def fail(e):
+                del_btn.configure(state="normal", text="Xoá")
+                msg.configure(text=f"Chưa xoá được: {e}")
+            bg(work, ok, fail)
+        del_btn = ctk.CTkButton(bb, text="Xoá", width=90, height=34, font=F(13, "bold"), fg_color="#DC2626",
+                                hover_color="#B91C1C", command=go)
+        del_btn.pack(side="right")
+        ctk.CTkButton(bb, text="Huỷ", width=80, height=34, font=F(13), fg_color="transparent", border_width=1,
+                      text_color=("#334155", "#E2E8F0"), command=win.destroy).pack(side="right", padx=8)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+        def place_():
+            win.update_idletasks()
+            x = root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - win.winfo_height()) // 3
+            win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+            win.lift()
+            win.focus_force()
+            win.grab_set()
+        win.after(80, place_)
+
+    def flash_jobs(text):
+        lb = ctk.CTkLabel(pg_j, text=text, font=F(12, "bold"), text_color="#16A34A", fg_color=("#F0FDF4", "#052E16"),
+                          corner_radius=8)
+        lb.place(relx=0.5, rely=0.97, anchor="s")
+        root.after(5000, lb.destroy)
 
     def toggle_campaign(cid):
         c = dict(hub["camps"].get(cid) or {})
@@ -677,7 +1160,7 @@ def build(G, ui):
             sc = d.get("score")
             tag = ("err" if fl["err"] else "review" if fl["review"] else "skip" if fl["skipped"] else
                    "s3" if sc == 3 else "ok" if fl["pushed"] else "work")
-            camp_name = "" if view["mode"] == "camp" else f" · {(hub['camps'].get(r['campaign_id']) or {}).get('name', '')}"
+            camp_name = "" if view["mode"] == "camp" else f" · {(hub['camps_all'].get(r['campaign_id']) or {}).get('name', '')}"
             dtree.insert("", "end", iid=r["call_id"], tags=(tag,), values=(
                 f"{d.get('phone', '')}  {d.get('name', '')}{camp_name}",
                 fmt_time(d.get('called_at')),
@@ -774,7 +1257,7 @@ def build(G, ui):
         hd.pack(fill="x", padx=6, pady=(6, 0))
         ctk.CTkLabel(hd, text=d.get("phone", ""), font=F(15, "bold")).pack(side="left")
         ctk.CTkLabel(hd, text=status_label(r), font=F(11, "bold"), text_color="#B45309").pack(side="right")
-        camp = (hub["camps"].get(r["campaign_id"]) or {}).get("name", "")
+        camp = (hub["camps_all"].get(r["campaign_id"]) or {}).get("name", "")
         ctk.CTkLabel(box, text=f"{d.get('name', '')} · {fmt_time(d.get('called_at'))} · "
                      f"{int(float(d.get('duration') or 0))} giây\n{camp}", font=F(11), text_color=MUTED,
                      anchor="w", justify="left").pack(fill="x", padx=6)

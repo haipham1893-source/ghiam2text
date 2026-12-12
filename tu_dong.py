@@ -128,6 +128,42 @@ ACTIONS = {
 _CLEAR_SCORE = ("score", "reason", "guess", "skipped", "need_review", "pushed_at", "error")
 
 
+DELETED_KEEP_DAYS = 30
+
+
+def delete_campaign(store, cid, purge, now=None):
+    """Xoá job tự động. purge=True: bỏ hẳn chiến dịch + xoá mọi cuộc trên n8n. purge=False: đánh dấu deleted
+    (máy không làm nữa, ẩn khỏi danh sách), cuộc giữ DELETED_KEEP_DAYS ngày rồi purge_deleted_campaigns dọn.
+    Dòng đã đẩy lên Google Sheet không bị đụng. Trả về số cuộc đã xoá."""
+    for _ in range(4):
+        v, ver = store.kv().get("campaigns") or ({}, 0)
+        v = dict(v or {})
+        if cid not in v:
+            break
+        if purge:
+            v.pop(cid)
+        else:
+            v[cid] = dict(v[cid], deleted=now or now_iso(), enabled=False)
+        won, _ = store.kv_put("campaigns", v, ver)
+        if won:
+            break
+    else:
+        raise RuntimeError("máy kia đang sửa danh sách chiến dịch, thử lại")
+    return store.delete_calls(cid) if purge else 0
+
+
+def purge_deleted_campaigns(store, now=None):
+    """Dọn chiến dịch đã xoá (giữ dữ liệu) quá DELETED_KEEP_DAYS ngày."""
+    v, _ = store.kv().get("campaigns") or ({}, 0)
+    t = now if now is not None else time.time()
+    done = []
+    for cid, c in (v or {}).items():
+        if isinstance(c, dict) and c.get("deleted") and t - parse_iso(c["deleted"]) > DELETED_KEEP_DAYS * 86400:
+            delete_campaign(store, cid, True)
+            done.append(cid)
+    return done
+
+
 def act_on_calls(store, rows, action):
     """Đổi trạng thái các cuộc để bộ chạy (máy nào đang bật tự động) làm lại. Trả (số được, số lỗi)."""
     ok = bad = 0
@@ -298,6 +334,12 @@ class Store:
         import base64
         return base64.b64decode(self.t("file_pull", {"drive_id": drive_id}).get("data_b64") or "")
 
+    def delete_calls(self, campaign_id):
+        """Xoá mọi cuộc của một chiến dịch trên n8n (dùng khi xoá job)."""
+        if not campaign_id:
+            raise ValueError("thiếu mã chiến dịch")
+        return self.t("calls_delete", {"campaign_id": campaign_id}).get("deleted", 0)
+
     def cleanup(self, days=30):
         return self.t("calls_cleanup", {"before": now_iso(time.time() - days * 86400)}).get("deleted", 0)
 
@@ -411,7 +453,7 @@ class Engine:
         g = (self.kv.get("rules") or ({}, 0))[0] or {}
         out = {}
         for k, c in v.items():
-            if isinstance(c, dict):
+            if isinstance(c, dict) and not c.get("deleted"):
                 # chiến dịch cũ có min_call_sec/min_answers/only_reply riêng: coi như ghi đè
                 old = {x: c.get(x) for x in ("min_call_sec", "min_answers") if c.get(x)}
                 out[k] = dict(c, _rules=merge_rules(g, old, c.get("rules")))
@@ -729,6 +771,11 @@ class Engine:
                             sync_crm_files(self.store)
                         except Exception as e:
                             self.log(f"Đồng bộ danh sách File CRM lỗi: {e}")
+                    try:
+                        for cid in purge_deleted_campaigns(self.store):
+                            self.log(f"Đã dọn job đã xoá quá {DELETED_KEEP_DAYS} ngày: {cid}")
+                    except Exception as e:
+                        self.log(f"Dọn job đã xoá lỗi: {e}")
                 if full:
                     last_full = self.clock()
                 did = self.step()

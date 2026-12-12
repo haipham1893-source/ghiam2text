@@ -40,6 +40,11 @@ class FakeN8n:
                     return {"ok": True, "won": False}
                 self.kv[k] = (body["value"], exp + 1)
                 return {"ok": True, "won": True, "version": exp + 1}
+            if action == "calls_delete":
+                ids = [k for k, r in self.calls.items() if r["campaign_id"] == body["campaign_id"]]
+                for k in ids:
+                    del self.calls[k]
+                return {"ok": True, "deleted": len(ids)}
             if action == "crm_write":
                 if self.fail_crm:
                     raise RuntimeError("Google lỗi")
@@ -243,3 +248,20 @@ def test_fill_missing_files(tmp_path):
     assert (tmp_path / "giao_dien.py").read_text() == "X = 'giao_dien.py'\n"
     assert (tmp_path / "ghiam2text.py").read_text() == "cu"
     assert T.fill_missing_files(S(), str(tmp_path), "13.0") == []
+
+
+def test_delete_campaign():
+    fake = FakeN8n()
+    st = T.Store(fake)
+    st.kv_put("campaigns", {"a": {"name": "A"}, "b": {"name": "B"}}, 0)
+    for i, cid in enumerate("aab"):
+        st.put({"call_id": f"x{i}", "campaign_id": cid, "status": T.S_REVIEW, "data": {}}, 0)
+    assert T.delete_campaign(st, "a", False, now="2026-11-01T00:00:00Z") == 0
+    v = st.kv()["campaigns"][0]
+    assert v["a"]["deleted"] and v["a"]["enabled"] is False and len(fake.calls) == 3
+    e = T.Engine(st, "M", {})
+    e.kv = st.kv()
+    assert list(e.campaigns()) == ["b"]
+    assert T.purge_deleted_campaigns(st, now=T.parse_iso("2026-12-12T00:00:00Z")) == ["a"]
+    assert "a" not in st.kv()["campaigns"][0] and len(fake.calls) == 1
+    assert T.delete_campaign(st, "b", True) == 1 and not fake.calls
