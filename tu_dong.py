@@ -117,6 +117,64 @@ def update_crm_files(store, fn):
     raise RuntimeError("máy kia đang sửa danh sách File CRM, thử lại")
 
 
+# ----------------------------------------------------------------- Làm lại cuộc (nút trong trang chi tiết job)
+ACTIONS = {
+    "rescore": "Claude chấm lại",
+    "rehear": "Nghe lại từ đầu",
+    "retry": "Thử lại ngay",
+    "repush": "Đẩy lại lên Sheet",
+    "review": "Đưa vào Nghe lại",
+}
+_CLEAR_SCORE = ("score", "reason", "guess", "skipped", "need_review", "pushed_at", "error")
+
+
+def act_on_calls(store, rows, action):
+    """Đổi trạng thái các cuộc để bộ chạy (máy nào đang bật tự động) làm lại. Trả (số được, số lỗi)."""
+    ok = bad = 0
+    for r in rows:
+        d = dict(r.get("data") or {})
+        st = r["status"]
+        if action == "rescore":
+            if not d.get("heard") and not d.get("fixed"):
+                bad += 1
+                continue
+            for k in _CLEAR_SCORE:
+                d.pop(k, None)
+            d.pop("filtered", None)
+            new = S_HEARD
+        elif action == "rehear":
+            for k in _CLEAR_SCORE + ("heard", "filtered"):
+                d.pop(k, None)
+            new = S_NEW
+        elif action == "retry":
+            new = {S_ERR_DL: S_NEW, S_ERR_CL: S_HEARD, S_ERR_PUSH: S_PUSH}.get(st)
+            if not new:
+                bad += 1
+                continue
+        elif action == "repush":
+            if d.get("score") is None:
+                bad += 1
+                continue
+            d.pop("skipped", None)
+            new = S_PUSH
+        elif action == "review":
+            d["need_review"] = True
+            d.pop("reviewed", None)
+            new = S_REVIEW
+        else:
+            raise ValueError(action)
+        d.update(tries=0, retry_at=0)
+        row = {"call_id": r["call_id"], "campaign_id": r["campaign_id"], "status": new, "lock_by": "", "lock_at": "",
+               "data": d}
+        won, ver = store.put(row, r["version"])
+        if won:
+            ok += 1
+            r.update(row, version=ver)
+        else:
+            bad += 1
+    return ok, bad
+
+
 def merge_rules(*layers):
     out = dict(DEFAULT_RULES)
     for lay in layers:
@@ -748,7 +806,7 @@ def parse_score_output(text):
 
 
 # ----------------------------------------------------------------- Cập nhật phiên bản
-APP_FILES = ("ghiam2text.py", "tu_dong.py", "tu_dong_gui.py", "robot_ucall.py")
+APP_FILES = ("ghiam2text.py", "tu_dong.py", "tu_dong_gui.py", "robot_ucall.py", "giao_dien.py")
 
 
 def ver_tuple(v):

@@ -889,4 +889,6 @@ def build(G, ui):
         root.after(2000, start)
     root.after(4000, periodic_update_check)
     root.after(5000, tick)
-    return {"stop": stop, "refresh": load_campaigns}
+    return {"stop": stop, "refresh": load_campaigns, "st": st, "edit_campaign": edit_campaign,
+            "robot_now": robot_now, "edit_rules": edit_rules, "crm_manager": crm_manager,
+            "ucall_account": ucall_account, "open_robot_browser": open_robot_browser}

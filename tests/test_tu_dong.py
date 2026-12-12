@@ -199,3 +199,22 @@ def test_rules_score_zero_not_pushed_and_custom_rules():
     b = T.Engine(T.Store(fake2), "B", h)
     drain([b])
     assert set(fake2.sheet) == {"84900000003"} and "Ten" not in fake2.sheet["84900000003"]
+
+
+def test_act_on_calls():
+    fake = setup_store()
+    log = []
+    a = T.Engine(T.Store(fake), "A", hooks(log))
+    drain([a])
+    store = T.Store(fake)
+    rows, _ = store.calls("0000")
+    assert len(rows) == 5
+    ok, bad = T.act_on_calls(store, rows[:2], "rescore")
+    assert ok == 2 and fake.calls[rows[0]["call_id"]]["status"] == T.S_HEARD
+    drain([a])
+    assert all(r["status"] == T.S_DONE for r in fake.calls.values())
+    rows, _ = store.calls("0000")
+    ok, bad = T.act_on_calls(store, rows, "retry")
+    assert ok == 0 and bad == 5
+    ok, _ = T.act_on_calls(store, rows[:1], "review")
+    assert ok == 1 and fake.calls[rows[0]["call_id"]]["status"] == T.S_REVIEW

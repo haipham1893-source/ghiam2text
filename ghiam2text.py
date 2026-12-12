@@ -1843,7 +1843,7 @@ class ReviewBook:
 
 # ----------------------------------------------------------------- Giao diện mới
 # ----------------------------------------------------------------- Chế độ tự động (robot UCall → Sheet CRM)
-APP_VERSION = "12.5"
+APP_VERSION = "13.0"
 AUTO_FILE = os.path.join(SCRIPT_DIR, "_tu_dong.json")       # bật/tắt tự động trên máy này
 ROBOT_PROFILE = os.path.join(APP_DIR, "robot_profile")       # trình duyệt riêng của robot (giữ phiên đăng nhập)
 ROBOT_FAIL_DIR = os.path.join(APP_DIR, "robot_loi")
@@ -2201,6 +2201,8 @@ def gui():
 
     main = ctk.CTkFrame(root, fg_color="transparent", corner_radius=0)
     main.grid(row=0, column=1, sticky="nsew")
+    statusbar = ctk.CTkFrame(root, fg_color=("#E2E8F0", "#0B1220"), corner_radius=0, height=28)
+    statusbar.grid(row=1, column=0, columnspan=2, sticky="ew")
     main.grid_rowconfigure(0, weight=1)
     main.grid_columnconfigure(0, weight=1)
     pages, nav_btns = {}, {}
@@ -2210,21 +2212,38 @@ def gui():
         for n, p in pages.items():
             p.grid_remove()
         pages[name].grid(row=0, column=0, sticky="nsew")
+        hl = NAV_OF.get(name, name)
+        if name == "detail" and gui_fn.get("detail_is_review"):
+            hl = "review"
         for n, b in nav_btns.items():
-            b.configure(fg_color=ACCENT if n == name else "transparent")
+            b.configure(fg_color=ACCENT if n == hl else "transparent")
+        if "on_show" in gui_fn:
+            try:
+                gui_fn["on_show"](name)
+            except Exception:
+                pass
         if name == "review":
             load_review()
         if name == "eval" and "load_eval" in gui_fn:
             gui_fn["load_eval"](script_var.get() or None)
 
-    for key, label in (("auto", "🤖   Tự động"), ("run", "▶   Chuyển đổi"), ("review", "🎧   Nghe lại"),
-                       ("script", "📝   Kịch bản"), ("eval", "⭐   Đánh giá KH"), ("fix", "🔤   Sửa từ")):
+    NAV_OF = {"detail": "jobs", "run": "jobs", "auto": "settings", "script": "settings", "eval": "settings",
+              "fix": "settings"}
+    for key, label in (("overview", "📊   Tổng quan"), ("jobs", "🗂   Công việc"), ("review", "🎧   Nghe lại"),
+                       ("settings", "⚙   Cài đặt")):
         b = ctk.CTkButton(side, text=label, anchor="w", font=F(14), height=42, corner_radius=10,
                           fg_color="transparent", hover_color="#1E293B", text_color="white",
-                          command=lambda k=key: show(k))
+                          command=lambda k=key: nav_click(k))
         b.pack(fill="x", padx=12, pady=3)
         nav_btns[key] = b
+    for key in ("overview", "jobs", "detail", "settings", "auto", "run", "review", "script", "eval", "fix"):
         pages[key] = ctk.CTkFrame(main, fg_color="transparent", corner_radius=0)
+
+    def nav_click(k):
+        if k == "review" and "open_review_auto" in gui_fn:
+            gui_fn["open_review_auto"]()
+        else:
+            show(k)
 
     def toggle_theme():
         ctk.set_appearance_mode("dark" if theme_sw.get() else "light")
@@ -4453,6 +4472,8 @@ def gui():
                     try:
                         val()
                     except Exception as e_:
+                        import traceback
+                        traceback.print_exc()
                         log(f"Lỗi giao diện tự động: {e_}")
                 elif kind == "evmsg":
                     ok_, msg_ = val
@@ -4716,7 +4737,32 @@ def gui():
     except Exception as e_:
         ctk.CTkLabel(pages["auto"], text=f"Chưa mở được trang Tự động: {e_}", font=F(13),
                      text_color="#DC2626").pack(padx=28, pady=28, anchor="w")
-    show("auto" if read_auto()["enabled"] else "run")
+    gui_fn["add_files"] = add_files
+
+    def select_job(path):
+        for n, it in enumerate(st["queue"]):
+            if it["path"] == path:
+                show("run")
+                qtree.selection_set(str(n))
+                qtree.see(str(n))
+                on_qselect()
+                return
+    gui_fn["select_job"] = select_job
+    try:
+        import giao_dien
+        gd = giao_dien.build(sys.modules[__name__], {
+            "ctk": ctk, "tk": tk, "ttk": ttk, "messagebox": messagebox, "root": root, "pages": pages,
+            "show": show, "F": F, "card": card, "title": title, "q": q, "ACCENT": ACCENT, "ACCENT2": ACCENT2,
+            "MUTED": MUTED, "auto": st.get("auto") or {}, "gui_fn": gui_fn, "st": st, "statusbar": statusbar,
+            "nav_btns": nav_btns})
+        gui_fn.update(gd)
+        show("overview")
+    except Exception as e_:
+        import traceback
+        traceback.print_exc()
+        ctk.CTkLabel(pages["overview"], text=f"Chưa mở được giao diện mới: {e_}", font=F(13),
+                     text_color="#DC2626", wraplength=800).pack(padx=28, pady=28, anchor="w")
+        show("overview")
     if "--an" in sys.argv:
         root.after(800, hide_to_tray)
     poll()
