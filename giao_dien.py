@@ -1146,6 +1146,7 @@ def build(G, ui):
         rows = rows_of(cid) if view["mode"] == "camp" else rows_of(None)
         f, s = f_var.get(), s_ent.get().strip()
         sel = set(dtree.selection())
+        ytop = dtree.yview()[0]
         dtree.delete(*dtree.get_children())
         d_rows.clear()
         counts = {k: 0 for k in FILTERS}
@@ -1171,9 +1172,13 @@ def build(G, ui):
         for k in sel:
             if dtree.exists(k):
                 dtree.selection_add(k)
+        root.after_idle(lambda: dtree.yview_moveto(ytop))
         upd_selbar()
         if view["focus"] and view["focus"] in d_rows:
-            draw_panel(d_rows[view["focus"]])
+            r_ = d_rows[view["focus"]]
+            same = panel_st["cid"] == r_["call_id"]
+            if not same or (not panel_st["dirty"] and panel_st["version"] != r_.get("version")):
+                draw_panel(r_)
         else:
             view["focus"] = None
             draw_panel(None)
@@ -1198,7 +1203,8 @@ def build(G, ui):
         s_ = dtree.selection()
         if len(s_) == 1 and s_[0] in d_rows:
             view["focus"] = s_[0]
-            draw_panel(d_rows[s_[0]])
+            if s_[0] != panel_st["cid"]:
+                draw_panel(d_rows[s_[0]])
     dtree.bind("<<TreeviewSelect>>", on_dselect)
 
     def do_action(action, rows, confirm=True):
@@ -1243,9 +1249,12 @@ def build(G, ui):
             return
         threading.Thread(target=lambda: G.play_url(url), daemon=True).start()
 
+    panel_st = {"cid": None, "version": None, "dirty": False}
+
     def draw_panel(r):
         for w in d_panel.winfo_children():
             w.destroy()
+        panel_st.update(cid=r["call_id"] if r else None, version=r.get("version") if r else None, dirty=False)
         if not r:
             ctk.CTkLabel(d_panel, text="Bấm một cuộc để nghe và sửa.\nGiữ Ctrl/Shift để chọn nhiều cuộc.", font=F(12),
                          text_color=MUTED, justify="left").pack(anchor="w", padx=14, pady=14)
@@ -1286,11 +1295,13 @@ def build(G, ui):
                 lab = ctk.CTkLabel(fr, text=f"Claude đoán: {g} · bấm để dùng", font=F(11), text_color="#7C3AED",
                                    anchor="w", justify="left", wraplength=290, cursor="hand2")
                 lab.pack(fill="x", padx=8)
-                lab.bind("<Button-1>", lambda _e, e=e, g=g: (e.delete(0, "end"), e.insert(0, g)))
+                lab.bind("<Button-1>", lambda _e, e=e, g=g: (e.delete(0, "end"), e.insert(0, g),
+                                                             panel_st.update(dirty=True)))
             e.pack(fill="x", padx=8, pady=(4, 8))
             if fixed.get(n):
                 e.insert(0, fixed[n])
             e.bind("<Return>", lambda _e: save())
+            e.bind("<Key>", lambda _e: panel_st.update(dirty=True), add="+")
             entries[n] = (e, h.get("text", ""))
         info = []
         if d.get("score") is not None:
@@ -1332,6 +1343,7 @@ def build(G, ui):
                 flash("✓ Đã lưu, Claude sẽ chấm lại rồi đẩy lên Sheet theo quy tắc.")
                 nxt = next_review(r["call_id"])
                 view["focus"] = nxt
+                panel_st.update(cid=None, dirty=False)
                 refresh(force=True)
             bg(work, ok, lambda e: mb.showwarning("Lưu", str(e)))
         bb = ctk.CTkFrame(box, fg_color="transparent")
