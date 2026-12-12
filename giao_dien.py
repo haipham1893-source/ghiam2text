@@ -13,6 +13,7 @@ import time
 import tu_dong as T
 
 REFRESH_SEC = 30
+MAX_STEP_COLS = 8
 STEP_COLORS = ("#64748B", "#2563EB", "#7C3AED", "#16A34A")
 SCORE_COLORS = {0: "#94A3B8", 1: "#F59E0B", 2: "#3B82F6", 3: "#DC2626"}
 ERR_STATES = (T.S_ERR_DL, T.S_ERR_CL, T.S_ERR_PUSH)
@@ -109,6 +110,29 @@ def answers_line(d):
     return "  ·  ".join(parts) or "—"
 
 
+def step_names(rows):
+    """Tên các bước theo thứ tự gặp đầu tiên trong các cuộc."""
+    out = []
+    for r in rows:
+        for st in (r.get("data") or {}).get("steps") or []:
+            n = st.get("name")
+            if n and n not in out:
+                out.append(n)
+    return out
+
+
+def step_texts(d, names):
+    heard, guess, fixed = d.get("heard") or {}, d.get("guess") or {}, d.get("fixed") or {}
+    if d.get("filtered"):
+        return [f"({d['filtered']})"] + [""] * (len(names) - 1) if names else []
+    out = []
+    for n in names:
+        t = fixed.get(n) or guess.get(n) or (heard.get(n) or {}).get("text") or ""
+        flag = (heard.get(n) or {}).get("flag")
+        out.append(f"{t}{' ⚠' if t and flag and n not in fixed else ''}")
+    return out
+
+
 def open_url(url):
     """Mở link bằng trình duyệt mặc định (os.startfile trên Windows: vỏ exe có thể không gom module webbrowser)."""
     if hasattr(os, "startfile"):
@@ -141,7 +165,7 @@ def fmt_dur(v):
         n = int(round(float(v)))
     except (TypeError, ValueError):
         return "—"
-    return f"{n} giây"
+    return str(n)
 
 
 def _sort_key(v):
@@ -235,6 +259,8 @@ def enhance_tree(tree, tk):
         except Exception:
             pass
 
+    gs["apply"] = apply
+
     def sort(c):
         cur = gs["sort"]
         if cur and cur[0] == c and not cur[1]:
@@ -293,6 +319,52 @@ def enhance_tree(tree, tk):
             pass
         tree.after(800, tick)
     tree.after(800, tick)
+
+
+def set_heading(tree, col, text):
+    gs = getattr(tree, "_gs", None)
+    if gs:
+        gs["head"][col] = text
+        t = text
+        if gs["sort"] and gs["sort"][0] == col:
+            t += " ▾" if gs["sort"][1] else " ▴"
+        if col in gs["filters"]:
+            t += " ⏷"
+        tree.heading(col, text=t)
+    else:
+        tree.heading(col, text=text)
+
+
+def sync_tree(tree, items):
+    """Cập nhật bảng tại chỗ: chỉ sửa dòng đổi, thêm dòng mới, bỏ dòng mất. Không xoá cả bảng rồi vẽ lại
+    (cách cũ làm bảng nháy và nhảy thứ tự mỗi lần tự làm mới). items = [(iid, values, tags)] theo thứ tự mặc định."""
+    gs = getattr(tree, "_gs", None)
+    hidden = list(gs["hidden"]) if gs else []
+    want = [it[0] for it in items]
+    wset = set(want)
+    gone = [i for i in list(tree.get_children("")) + hidden if i not in wset]
+    if gone:
+        tree.delete(*gone)
+    changed = bool(gone)
+    for iid, vals, tags in items:
+        vals = tuple("" if v is None else str(v) for v in vals)
+        tags = tuple(tags)
+        if tree.exists(iid):
+            cur = tree.item(iid)
+            if tuple(str(x) for x in (cur.get("values") or ())) != vals or tuple(cur.get("tags") or ()) != tags:
+                tree.item(iid, values=vals, tags=tags)
+                changed = True
+        else:
+            tree.insert("", "end", iid=iid, values=vals, tags=tags)
+            changed = True
+    if gs and (gs["sort"] or gs["filters"]):
+        if changed or tuple(tree.get_children("")) != gs["sig"]:
+            gs["apply"]()
+    else:
+        if list(tree.get_children("")) != want:
+            for n, iid in enumerate(want):
+                tree.move(iid, "", n)
+    return changed
 
 
 def enhance_all(widget, tk, ttk):
@@ -1051,7 +1123,7 @@ def build(G, ui):
     FILTERS = ["Tất cả", "Chờ sếp nghe", "Lỗi", "Điểm 3", "Điểm 2", "Điểm 1", "Bỏ", "Chưa đẩy", "Đang làm"]
     f_var = tk.StringVar(value="Tất cả")
     f_seg = ctk.CTkSegmentedButton(chips, values=FILTERS, variable=f_var, font=F(11),
-                                   command=lambda _v: draw_detail_list())
+                                   command=lambda _v: draw_detail())
     f_seg.pack(side="left")
     s_ent = ctk.CTkEntry(d_list, height=30, placeholder_text="🔍 Tìm SĐT, tên, câu nói, lý do...")
     s_ent.pack(fill="x", padx=12, pady=(2, 2))
@@ -1076,18 +1148,32 @@ def build(G, ui):
                       command=lambda a=act: do_action(a, selected_rows())).pack(side="left", padx=3, pady=(0, 4))
     dbox = tk.Frame(d_list, bd=0, highlightthickness=0)
     dbox.pack(fill="both", expand=True, padx=12, pady=(4, 12))
-    dtree = ttk.Treeview(dbox, columns=("cust", "time", "dur", "ans", "score", "reason", "status"), show="headings",
-                         style="G.Treeview", selectmode="extended")
-    for col, txt, w in (("cust", "Khách", 210), ("time", "Giờ gọi", 115), ("dur", "Thời lượng", 110), ("ans", "Lời khách từng bước", 300),
-                        ("score", "Điểm", 62), ("reason", "Lý do (Claude)", 180), ("status", "Trạng thái", 110)):
+    STEP_COLS = tuple(f"st{i}" for i in range(MAX_STEP_COLS))
+    dtree = ttk.Treeview(dbox, columns=("cust", "time", "dur", "score", "status", "reason") + STEP_COLS,
+                         show="headings", style="G.Treeview", selectmode="extended")
+    for col, txt, w in (("cust", "Khách", 190), ("time", "Giờ gọi", 105), ("dur", "Giây", 55),
+                        ("score", "Điểm", 60), ("status", "Trạng thái", 135), ("reason", "Đánh giá (Claude)", 230)) + \
+            tuple((c, f"Bước {i + 1}", 170) for i, c in enumerate(STEP_COLS)):
         dtree.heading(col, text=txt, anchor="w")
-        dtree.column(col, width=w, minwidth=40, anchor="w", stretch=(col in ("ans", "reason")))
-    dtree.configure(displaycolumns=("cust", "time", "dur", "score", "status", "ans", "reason"))
+        dtree.column(col, width=w, minwidth=40, anchor="w", stretch=False)
+    d_steps = {"names": None}
+
+    def set_step_cols(names):
+        names = list(names)[:MAX_STEP_COLS]
+        if names == d_steps["names"]:
+            return
+        d_steps["names"] = names
+        for i, c in enumerate(STEP_COLS):
+            set_heading(dtree, c, names[i] if i < len(names) else f"Bước {i + 1}")
+        dtree.configure(displaycolumns=("cust", "time", "dur", "score", "status", "reason") + STEP_COLS[:len(names)])
+    set_step_cols([])
     for tg, col in (("s3", "#DC2626"), ("review", "#B45309"), ("err", "#B91C1C"), ("skip", "#94A3B8"),
                     ("ok", "#15803D"), ("work", "#2563EB")):
         dtree.tag_configure(tg, foreground=col)
     dsb = ctk.CTkScrollbar(dbox, command=dtree.yview)
-    dtree.configure(yscrollcommand=dsb.set)
+    dxsb = ctk.CTkScrollbar(dbox, command=dtree.xview, orientation="horizontal")
+    dtree.configure(yscrollcommand=dsb.set, xscrollcommand=dxsb.set)
+    dxsb.pack(side="bottom", fill="x")
     dtree.pack(side="left", fill="both", expand=True)
     dsb.pack(side="right", fill="y")
     d_rows = {}
@@ -1117,9 +1203,25 @@ def build(G, ui):
                 return False
         return True
 
+    d_keys = {"head": None, "stages": None}
+
     def draw_detail():
         cid = view["camp"]
         c = hub["camps"].get(cid) or {}
+        hkey = (view["mode"], cid, c.get("enabled", True), c.get("name"), c.get("sheet_id"), c.get("tab"),
+                robot_times(), sheet_name(c.get("sheet_id")))
+        if hkey != d_keys["head"]:
+            d_keys["head"] = hkey
+            draw_detail_head(cid, c)
+        rows = rows_of(cid) if view["mode"] == "camp" else rows_of(None)
+        s = camp_stats(rows)
+        skey = (view["mode"], cid, tuple(sorted(s.items())), robot_times(), f_var.get())
+        if skey != d_keys["stages"]:
+            d_keys["stages"] = skey
+            draw_detail_stages(rows, s)
+        draw_detail_list()
+
+    def draw_detail_head(cid, c):
         for w in d_btns.winfo_children():
             w.destroy()
         if view["mode"] == "review":
@@ -1146,10 +1248,10 @@ def build(G, ui):
                                  ("📜 Nhật ký", lambda: show("auto"), "#475569")):
                 ctk.CTkButton(d_btns, text=txt, height=32, width=10, font=F(12, "bold"), fg_color=col,
                               command=fn).pack(side="left", padx=3)
+
+    def draw_detail_stages(rows, s):
         for w in d_stages.winfo_children():
             w.destroy()
-        rows = rows_of(cid) if view["mode"] == "camp" else rows_of(None)
-        s = camp_stats(rows)
         t = s["total"]
         for i, (lbl, v, sub, filt) in enumerate((("1. Lấy dữ liệu", t, robot_times(), "Tất cả"),
                                                  ("2. Nghe", s["heard"], "", "Đang làm"),
@@ -1158,19 +1260,18 @@ def build(G, ui):
                                                  ("4. Đẩy Sheet", s["pushed"], f"{s['skipped']} bỏ · {s['err']} lỗi",
                                                   "Chưa đẩy"))):
             stage_box(d_stages, lbl, v, t, STEP_COLORS[i], sub,
-                      on_click=lambda f=filt: (f_var.set(f), draw_detail_list()),
+                      on_click=lambda f=filt: (f_var.set(f), draw_detail()),
                       active=f_var.get() == filt).pack(side="left", fill="x", expand=True, padx=(0 if i == 0 else 8, 0))
-        draw_detail_list()
 
     def draw_detail_list():
         cid = view["camp"]
         rows = rows_of(cid) if view["mode"] == "camp" else rows_of(None)
         f, s = f_var.get(), s_ent.get().strip()
-        sel = set(dtree.selection())
-        ytop = dtree.yview()[0]
-        dtree.delete(*dtree.get_children())
         d_rows.clear()
         counts = {k: 0 for k in FILTERS}
+        names = step_names(rows)[:MAX_STEP_COLS]
+        set_step_cols(names)
+        items = []
         for r in sorted(rows, key=lambda r: (r.get("data") or {}).get("called_at", ""), reverse=True):
             for k in FILTERS:
                 if match(r, k, ""):
@@ -1183,17 +1284,13 @@ def build(G, ui):
             tag = ("err" if fl["err"] else "review" if fl["review"] else "skip" if fl["skipped"] else
                    "s3" if sc == 3 else "ok" if fl["pushed"] else "work")
             camp_name = "" if view["mode"] == "camp" else f" · {(hub['camps_all'].get(r['campaign_id']) or {}).get('name', '')}"
-            dtree.insert("", "end", iid=r["call_id"], tags=(tag,), values=(
-                f"{d.get('phone', '')}  {d.get('name', '')}{camp_name}",
-                fmt_time(d.get('called_at')), fmt_dur(d.get('duration')),
-                answers_line(d), "—" if sc is None else sc, d.get("reason", "") or d.get("error", ""),
-                status_label(r)))
+            vals = ((f"{d.get('phone', '')}  {d.get('name', '')}{camp_name}", fmt_time(d.get('called_at')),
+                     fmt_dur(d.get('duration')), "—" if sc is None else sc, status_label(r),
+                     d.get("reason", "") or d.get("error", "")) +
+                    tuple(step_texts(d, names)) + ("",) * (MAX_STEP_COLS - len(names)))
+            items.append((r["call_id"], vals, (tag,)))
             d_rows[r["call_id"]] = r
-        f_seg.configure(values=[k for k in FILTERS])
-        for k in sel:
-            if dtree.exists(k):
-                dtree.selection_add(k)
-        root.after_idle(lambda: dtree.yview_moveto(ytop))
+        sync_tree(dtree, items)
         upd_selbar()
         if view["focus"] and view["focus"] in d_rows:
             r_ = d_rows[view["focus"]]
@@ -1202,7 +1299,8 @@ def build(G, ui):
                 draw_panel(r_)
         else:
             view["focus"] = None
-            draw_panel(None)
+            if panel_st["cid"] is not None or not panel_st.get("empty"):
+                draw_panel(None)
         sel_lbl.configure(text=sel_lbl.cget("text"))
         chips_counts = "  ".join(f"{k}: {v}" for k, v in counts.items() if v and k != "Tất cả")
         d_sub_txt = d_sub.cget("text").split("   ║")[0]
@@ -1230,17 +1328,65 @@ def build(G, ui):
     dtree.bind("<Control-a>", lambda _e: (dtree.selection_set(dtree.get_children()), "break")[1])
     dtree.bind("<Control-A>", lambda _e: (dtree.selection_set(dtree.get_children()), "break")[1])
 
+    act_st = {"busy": False, "n": 0, "t": 0, "label": ""}
+    act_bar = ctk.CTkLabel(d_list, text="", font=F(13, "bold"), height=34, corner_radius=8,
+                           fg_color=("#DBEAFE", "#1E3A8A"), text_color=("#1E3A8A", "#DBEAFE"), anchor="w")
+
+    def show_act(text, kind="busy", hide_after=0):
+        col = {"busy": (("#DBEAFE", "#1E3A8A"), ("#1E3A8A", "#DBEAFE")),
+               "ok": (("#DCFCE7", "#14532D"), ("#14532D", "#DCFCE7")),
+               "err": (("#FEE2E2", "#7F1D1D"), ("#7F1D1D", "#FEE2E2"))}[kind]
+        act_bar.configure(text="   " + text, fg_color=col[0], text_color=col[1])
+        if not act_bar.winfo_ismapped():
+            act_bar.pack(fill="x", padx=12, pady=(0, 4), before=dbox)
+        act_st["hide"] = act_st.get("hide", 0) + 1
+        if hide_after:
+            tok = act_st["hide"]
+            root.after(hide_after, lambda: act_st["hide"] == tok and act_bar.pack_forget())
+
+    def poll_act():
+        if not act_st["busy"]:
+            return
+        show_act(f"⏳ {act_st['label']}: {act_st['n']}/{act_st['t']} cuộc…")
+        root.after(300, poll_act)
+
+    def camp_rules_of(cid):
+        return T.camp_rules(hub["camps_all"].get(cid) or {}, hub.get("rules") or {})
+
     def do_action(action, rows, confirm=True):
         if not rows:
+            return
+        if act_st["busy"]:
+            show_act(f"⏳ Đang làm \"{act_st['label']}\", đợi xong rồi bấm tiếp.")
             return
         if confirm and len(rows) > 1 and not mb.askyesno(T.ACTIONS[action], f"{T.ACTIONS[action]} {len(rows)} cuộc?"):
             return
         store = G.auto_store()
-        bg(lambda: T.act_on_calls(store, rows, action),
-           lambda res: (flash(f"✓ {T.ACTIONS[action]}: {res[0]} cuộc" + (f", {res[1]} cuộc không áp được" if res[1]
-                                                                         else "") +
-                              ". Máy đang bật tự động sẽ làm trong ít phút."), refresh(force=True)),
-           lambda e: mb.showwarning(T.ACTIONS[action], str(e)))
+        act_st.update(busy=True, n=0, t=len(rows), label=T.ACTIONS[action])
+        poll_act()
+
+        def prog(n, t):
+            act_st["n"] = n
+
+        def done(res):
+            act_st["busy"] = False
+            if action.startswith("score"):
+                sc = int(action[5:])
+                pushed = sc in (camp_rules_of(rows[0]["campaign_id"]).get("push_scores") or [])
+                tail = (" Máy đang bật tự động sẽ đẩy lên Sheet trong ít phút." if pushed
+                        else " Các cuộc này chuyển sang \"Bỏ\", không đẩy lên Sheet.")
+            else:
+                tail = " Máy đang bật tự động sẽ làm trong ít phút."
+            msg = f"✓ {T.ACTIONS[action]}: xong {res[0]} cuộc" + (f", {res[1]} cuộc không áp được" if res[1] else "") + "." + tail
+            show_act(msg, "ok" if not res[1] else "err", hide_after=12000)
+            draw_detail()
+            refresh(force=True)
+
+        def fail(e):
+            act_st["busy"] = False
+            show_act(f"✗ {T.ACTIONS[action]} lỗi: {e}", "err", hide_after=15000)
+            draw_detail()
+        bg(lambda: T.act_on_calls(store, rows, action, rules_of=camp_rules_of, progress=prog), done, fail)
 
     def bulk_action(action):
         sel = selected_rows()
@@ -1277,7 +1423,8 @@ def build(G, ui):
     def draw_panel(r):
         for w in d_panel.winfo_children():
             w.destroy()
-        panel_st.update(cid=r["call_id"] if r else None, version=r.get("version") if r else None, dirty=False)
+        panel_st.update(cid=r["call_id"] if r else None, version=r.get("version") if r else None, dirty=False,
+                        empty=not r)
         if not r:
             ctk.CTkLabel(d_panel, text="Bấm một cuộc để nghe và sửa.\nGiữ Ctrl/Shift để chọn nhiều cuộc.", font=F(12),
                          text_color=MUTED, justify="left").pack(anchor="w", padx=14, pady=14)
@@ -1468,14 +1615,27 @@ def build(G, ui):
                          (f"Đồng bộ n8n ✓ {int(time.time() - hub['at'])} giây trước" if hub["at"] else "Đang đọc..."))
 
     # ================================================= Vẽ lại / hẹn giờ
-    def redraw():
+    drawn = {}
+
+    def data_sig():
         try:
-            if pg_o.winfo_ismapped():
-                draw_overview()
-            if pg_j.winfo_ismapped():
-                draw_jobs()
-            if pg_d.winfo_ismapped():
-                draw_detail()
+            return hash((tuple((r["call_id"], r.get("version"), r["status"]) for r in hub["calls"]),
+                         repr(hub.get("camps_all")), repr(hub.get("crm")), repr(hub.get("robot")),
+                         repr(hub.get("rules")), repr(hub.get("file_prog")), hub.get("err"),
+                         repr(st_main.get("queue"))))
+        except Exception:
+            return time.time()
+
+    def redraw(force=False):
+        """Chỉ vẽ lại trang khi dữ liệu thật sự đổi (trước đây 30 giây vẽ lại cả trang một lần nên bị nháy)."""
+        sig = data_sig()
+        try:
+            for name, pg, fn in (("o", pg_o, draw_overview), ("j", pg_j, draw_jobs), ("d", pg_d, draw_detail)):
+                if pg.winfo_ismapped() and (force or name == "d" or drawn.get(name) != sig):
+                    drawn[name] = sig
+                    fn()
+            if hub["at"]:
+                o_upd.configure(text=f"Cập nhật {time.strftime('%H:%M', time.localtime(hub['at']))} ⟳")
             draw_status()
             badge()
         except Exception as e_:

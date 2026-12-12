@@ -171,16 +171,54 @@ def purge_deleted_campaigns(store, now=None):
     return done
 
 
-def act_on_calls(store, rows, action):
-    """Đổi trạng thái các cuộc để bộ chạy (máy nào đang bật tự động) làm lại. Trả (số được, số lỗi)."""
-    ok = bad = 0
-    for r in rows:
+def camp_rules(camp, general=None):
+    """Quy tắc thật của một chiến dịch = quy tắc chung + giá trị riêng của chiến dịch."""
+    c = camp or {}
+    old = {x: c.get(x) for x in ("min_call_sec", "min_answers") if c.get(x)}
+    return merge_rules(general or {}, old, c.get("rules"))
+
+
+def act_on_calls(store, rows, action, rules_of=None, progress=None, workers=6):
+    """Đổi trạng thái các cuộc để bộ chạy (máy nào đang bật tự động) làm lại. Trả (số được, số lỗi).
+    rules_of(campaign_id) -> quy tắc: sếp đặt điểm mà quy tắc không đẩy điểm đó thì ghi "Bỏ" luôn, khỏi chờ máy chạy.
+    progress(xong, tổng): gọi sau mỗi cuộc (từ luồng làm việc). Ghi song song vài cuộc một lúc cho nhanh."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    res = {"ok": 0, "bad": 0, "n": 0}
+    lock = threading.Lock()
+
+    def one(r):
+        try:
+            good = _act_one(store, r, action, rules_of)
+        except ValueError:
+            raise
+        except Exception:
+            good = False
+        with lock:
+            res["ok" if good else "bad"] += 1
+            res["n"] += 1
+            n = res["n"]
+        if progress:
+            try:
+                progress(n, len(rows))
+            except Exception:
+                pass
+    if workers <= 1 or len(rows) <= 1:
+        for r in rows:
+            one(r)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(one, rows))
+    return res["ok"], res["bad"]
+
+
+def _act_one(store, r, action, rules_of=None):
+    if True:
         d = dict(r.get("data") or {})
         st = r["status"]
         if action == "rescore":
             if not d.get("heard") and not d.get("fixed"):
-                bad += 1
-                continue
+                return False
             for k in _CLEAR_SCORE:
                 d.pop(k, None)
             d.pop("filtered", None)
@@ -192,12 +230,10 @@ def act_on_calls(store, rows, action):
         elif action == "retry":
             new = {S_ERR_DL: S_NEW, S_ERR_CL: S_HEARD, S_ERR_PUSH: S_PUSH}.get(st)
             if not new:
-                bad += 1
-                continue
+                return False
         elif action == "repush":
             if d.get("score") is None:
-                bad += 1
-                continue
+                return False
             d.pop("skipped", None)
             new = S_PUSH
         elif action == "review":
@@ -210,6 +246,10 @@ def act_on_calls(store, rows, action):
                 d.pop(k, None)
             d.update(score=sc, reason=f"Sếp đặt {sc} điểm", reviewed=True, manual=True)
             new = S_PUSH                 # bộ chạy tự bỏ nếu quy tắc không đẩy điểm này
+            rl = rules_of(r["campaign_id"]) if rules_of else None
+            if rl is not None and sc not in (rl.get("push_scores") or []):
+                d["skipped"] = f"Sếp đặt {sc} điểm, quy tắc không đẩy"
+                new = S_DONE
         else:
             raise ValueError(action)
         d.update(tries=0, retry_at=0)
@@ -217,11 +257,8 @@ def act_on_calls(store, rows, action):
                "data": d}
         won, ver = store.put(row, r["version"])
         if won:
-            ok += 1
             r.update(row, version=ver)
-        else:
-            bad += 1
-    return ok, bad
+        return bool(won)
 
 
 def merge_rules(*layers):
@@ -468,8 +505,7 @@ class Engine:
         for k, c in v.items():
             if isinstance(c, dict) and not c.get("deleted"):
                 # chiến dịch cũ có min_call_sec/min_answers/only_reply riêng: coi như ghi đè
-                old = {x: c.get(x) for x in ("min_call_sec", "min_answers") if c.get(x)}
-                out[k] = dict(c, _rules=merge_rules(g, old, c.get("rules")))
+                out[k] = dict(c, _rules=camp_rules(c, g))
         return out
 
     def active_campaigns(self):

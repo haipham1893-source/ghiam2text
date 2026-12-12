@@ -287,3 +287,22 @@ def test_zero_long_call_held_for_review_and_bulk_score():
     drain([a])
     assert fake.calls["id1"]["status"] == T.S_DONE and "84900000001" not in fake.sheet
     assert fake.calls["id2"]["status"] == T.S_DONE and fake.sheet["84900000002"]["ChatLuongKhach"] in (2, "2")
+
+
+def test_bulk_score0_marks_skip_at_once_with_progress():
+    fake = setup_store()
+    log = []
+    h = hooks(log)
+    h["score"] = lambda calls, camp: {c["call_id"]: {"score": 0, "reason": "x"} for c in calls}
+    drain([T.Engine(T.Store(fake), "A", h)])
+    store = T.Store(fake)
+    rows = store.calls("0000")[0]
+    assert len(rows) >= 3
+    seen = []
+    ok, bad = T.act_on_calls(store, rows, "score0", rules_of=lambda cid: T.camp_rules({}, {}),
+                             progress=lambda n, t: seen.append((n, t)))
+    assert ok == len(rows) and bad == 0
+    assert sorted(seen)[-1] == (len(rows), len(rows))
+    for r in store.calls("0000")[0]:
+        d = r["data"] if isinstance(r["data"], dict) else json.loads(r["data"])
+        assert r["status"] == T.S_DONE and d["skipped"] and d["score"] == 0
