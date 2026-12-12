@@ -74,6 +74,7 @@ def build(G, ui):
     mk(btns, "🌐  Mở trình duyệt robot", lambda: open_robot_browser(), "#0F766E")
     mk(btns, "⟳  Robot lấy cuộc ngay", lambda: robot_now(), "#7C3AED")
     mk(btns, "⚖  Quy tắc chung", lambda: edit_rules(), "#B45309")
+    mk(btns, "📄  File CRM", lambda: crm_manager(), "#0E7490")
     msg = ctk.CTkLabel(c1, text="", font=F(12), anchor="w", justify="left", wraplength=900)
     msg.pack(fill="x", padx=16, pady=(0, 6))
     logbox = ctk.CTkTextbox(c1, height=110, font=F(11))
@@ -227,7 +228,9 @@ def build(G, ui):
 
     def load_campaigns(done=None):
         def work():
-            return G.auto_store().kv().get("campaigns") or ({}, 0)
+            kv = G.auto_store().kv()
+            st["crm_files"] = ((kv.get("crm_files") or ({}, 0))[0] or {}).get("files") or {}
+            return kv.get("campaigns") or ({}, 0)
 
         def fill(res):
             st["camps"], st["camps_ver"] = (res[0] or {}), res[1]
@@ -333,6 +336,179 @@ def build(G, ui):
         bg(lambda: G.auto_store().kv().get("rules") or ({}, 0), loaded,
            lambda e: info.configure(text=f"Chưa đọc được: {e}", text_color="#DC2626"))
 
+    # ================================================= File CRM
+    def crm_manager():
+        win = ctk.CTkToplevel(root)
+        win.title("File CRM")
+        win.geometry("980x600")
+        win.transient(root)
+        ctk.CTkLabel(win, text="File CRM (Google Sheet)", font=F(15, "bold"), anchor="w").pack(fill="x", padx=18,
+                                                                                            pady=(14, 0))
+        ctk.CTkLabel(win, text="Danh sách file Sheet để chọn khi cài chiến dịch. Thêm tay bằng link, hoặc tự đồng bộ từ "
+                     "một thư mục Drive (30 phút/lần khi chế độ tự động đang chạy). Hai máy dùng chung.",
+                     font=F(11), text_color=MUTED, anchor="w", justify="left", wraplength=940).pack(fill="x", padx=18)
+        top = ctk.CTkFrame(win, fg_color="transparent")
+        top.pack(fill="x", padx=16, pady=8)
+        ctk.CTkLabel(top, text="Thư mục Drive:", font=F(12, "bold")).pack(side="left")
+        folder_e = ctk.CTkEntry(top, width=420, height=32, placeholder_text="Dán link thư mục drive.google.com/drive/folders/...")
+        folder_e.pack(side="left", padx=6)
+        auto_v = tk.BooleanVar(value=True)
+        ctk.CTkSwitch(top, text="Tự đồng bộ", variable=auto_v, font=F(12)).pack(side="left", padx=6)
+        sync_b = ctk.CTkButton(top, text="⟳  Đồng bộ ngay", width=130, height=32, font=F(12, "bold"),
+                               command=lambda: do_sync())
+        sync_b.pack(side="left", padx=4)
+        cols = ("name", "tab", "src", "camps", "stats")
+        tv = ttk.Treeview(win, columns=cols, show="headings", height=12)
+        for c_, t_, w_ in (("name", "Tên file", 330), ("tab", "Tab", 80), ("src", "Nguồn", 110),
+                           ("camps", "Chiến dịch dùng", 200), ("stats", "Trên Sheet (điểm 0/1/2/3 · tổng)", 230)):
+            tv.heading(c_, text=t_)
+            tv.column(c_, width=w_, anchor="w")
+        tv.pack(fill="both", expand=True, padx=16, pady=4)
+        info = ctk.CTkLabel(win, text="Đang tải...", font=F(12), text_color=MUTED, anchor="w")
+        info.pack(fill="x", padx=18)
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=16, pady=10)
+        data = {"v": {}}
+
+        def fill(v):
+            data["v"] = v or {}
+            if v.get("folder_id") and not folder_e.get().strip():
+                folder_e.insert(0, f"https://drive.google.com/drive/folders/{v['folder_id']}")
+            auto_v.set(v.get("auto_sync", True))
+            tv.delete(*tv.get_children())
+            used = {}
+            for cid, c in (st.get("camps") or {}).items():
+                if c.get("sheet_id"):
+                    used.setdefault(c["sheet_id"], []).append(c.get("name") or cid)
+            for sid, f in sorted((v.get("files") or {}).items(), key=lambda kv: kv[1].get("name", "")):
+                stt = f.get("stats") or {}
+                by = stt.get("by_score") or {}
+                stats = (f"{by.get('0', 0)}/{by.get('1', 0)}/{by.get('2', 0)}/{by.get('3', 0)} · {stt.get('total', 0)}"
+                         if stt else "–")
+                src = "Thư mục Drive" + (" (đã mất)" if f.get("missing") else "") if f.get("source") == "drive" else "Thêm tay"
+                tv.insert("", "end", iid=sid, values=(f.get("name") or sid, f.get("tab") or "Leads", src,
+                                                       ", ".join(used.get(sid, [])) or "–", stats))
+            info.configure(text=(f"{len(v.get('files') or {})} file · đồng bộ lần cuối {v.get('synced_at', '–')[:16]}"),
+                           text_color=MUTED)
+
+        def load():
+            bg(lambda: (G.auto_store().kv().get("crm_files") or ({}, 0))[0] or {}, fill,
+               lambda e: info.configure(text=f"Chưa đọc được: {e}", text_color="#DC2626"))
+
+        def do_sync():
+            fid = T.folder_id_from(folder_e.get())
+            if not fid:
+                info.configure(text="Dán link thư mục Drive trước.", text_color="#DC2626")
+                return
+            sync_b.configure(state="disabled", text="Đang đồng bộ...")
+
+            def work():
+                store = G.auto_store()
+                v = T.sync_crm_files(store, fid)
+                if v.get("auto_sync", True) != bool(auto_v.get()):
+                    v = T.update_crm_files(store, lambda d: dict(d, auto_sync=bool(auto_v.get())))
+                return v
+
+            def done(v):
+                sync_b.configure(state="normal", text="⟳  Đồng bộ ngay")
+                fill(v)
+                info.configure(text=f"✓ Đã đồng bộ: {len(v.get('files') or {})} file.", text_color="#16A34A")
+
+            def err(e):
+                sync_b.configure(state="normal", text="⟳  Đồng bộ ngay")
+                info.configure(text=f"Đồng bộ lỗi: {e}", text_color="#DC2626")
+            bg(work, done, err)
+
+        def add_manual():
+            d = ctk.CTkInputDialog(title="Thêm file CRM", text="Dán link Google Sheet (docs.google.com/spreadsheets/...):")
+            link = (d.get_input() or "").strip()
+            sid = G.sheet_id_from(link)
+            if not sid:
+                return
+            d2 = ctk.CTkInputDialog(title="Thêm file CRM", text="Tên tab để ghi (mặc định Leads):")
+            tab = (d2.get_input() or "").strip() or "Leads"
+
+            def fn(v):
+                v["files"][sid] = dict(v["files"].get(sid) or {}, name=(v["files"].get(sid) or {}).get("name") or sid,
+                                       tab=tab, source=(v["files"].get(sid) or {}).get("source") or "tay")
+                return v
+
+            def work():
+                store = G.auto_store()
+                v = T.update_crm_files(store, fn)
+                try:      # lấy tên file + thống kê luôn
+                    stt = store.crm_stats(sid, tab)
+                    v = T.update_crm_files(store, lambda x: (x["files"][sid].update(stats=stt, stats_at=T.now_iso()), x)[1])
+                except Exception as e:
+                    raise RuntimeError(f"Đã thêm, nhưng chưa đọc được Sheet (kiểm tra link/tab): {e}")
+                return v
+            bg(work, fill, lambda e: (info.configure(text=str(e), text_color="#DC2626"), load()))
+
+        def sel():
+            s_ = tv.selection()
+            return s_[0] if s_ else None
+
+        def edit_tab():
+            sid = sel()
+            if not sid:
+                return
+            d = ctk.CTkInputDialog(title="Đổi tab", text="Tên tab để ghi:")
+            tab = (d.get_input() or "").strip()
+            if tab:
+                bg(lambda: T.update_crm_files(G.auto_store(), lambda v: (v["files"][sid].update(tab=tab), v)[1]), fill)
+
+        def stats():
+            ids = list(tv.selection()) or list(tv.get_children())
+            info.configure(text=f"Đang đọc {len(ids)} Sheet...", text_color=MUTED)
+
+            def work():
+                store = G.auto_store()
+                files = (data["v"].get("files") or {})
+                got = {}
+                for sid in ids:
+                    try:
+                        got[sid] = store.crm_stats(sid, (files.get(sid) or {}).get("tab") or "Leads")
+                    except Exception as e:
+                        got[sid] = {"error": str(e)}
+
+                def fn(v):
+                    for sid, stt in got.items():
+                        if sid in v["files"] and "error" not in stt:
+                            v["files"][sid].update(stats=stt, stats_at=T.now_iso())
+                    return v
+                return T.update_crm_files(store, fn), got
+
+            def done(res):
+                v, got = res
+                fill(v)
+                bad = [k for k, x in got.items() if "error" in x]
+                info.configure(text=(f"✓ Đã cập nhật thống kê {len(got) - len(bad)} file" +
+                                     (f", lỗi {len(bad)} file (sai tab?)" if bad else "")),
+                               text_color="#DC2626" if bad else "#16A34A")
+            bg(work, done, lambda e: info.configure(text=f"Lỗi: {e}", text_color="#DC2626"))
+
+        def open_sheet():
+            sid = sel()
+            if sid:
+                import webbrowser
+                webbrowser.open(f"https://docs.google.com/spreadsheets/d/{sid}/edit")
+
+        def remove():
+            sid = sel()
+            if not sid or not mb.askyesno("File CRM", "Bỏ file này khỏi danh sách? (file trên Drive giữ nguyên)"):
+                return
+            bg(lambda: T.update_crm_files(G.auto_store(), lambda v: (v["files"].pop(sid, None), v)[1]), fill)
+
+        for t_, f_, c_ in (("＋  Thêm tay", add_manual, ACCENT), ("✎  Đổi tab", edit_tab, "#475569"),
+                           ("📊  Cập nhật thống kê", stats, "#7C3AED"), ("↗  Mở Sheet", open_sheet, "#475569"),
+                           ("✕  Bỏ khỏi danh sách", remove, "#B91C1C")):
+            ctk.CTkButton(bar, text=t_, width=150, height=34, font=F(12, "bold"), fg_color=c_,
+                          command=f_).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(bar, text="Đóng", width=90, height=34, fg_color="transparent", border_width=1,
+                      text_color=("#0F172A", "#E2E8F0"), command=win.destroy).pack(side="right")
+        tv.bind("<Double-1>", lambda _e: open_sheet())
+        load()
+
     def save_campaign(cid, data, done):
         def work():
             store = G.auto_store()
@@ -372,9 +548,30 @@ def build(G, ui):
         row("Tên chiến dịch", "name")
         row("Link trang báo cáo chiến dịch trên UCall", "report_url",
             "Mở chiến dịch trên app.ucall.vn, vào Báo cáo › Chi tiết, chép link trên thanh địa chỉ (…/report/detail) dán vào đây.")
-        row("Link Google Sheet CRM", "sheet_link", "Dán link file Google Sheet (docs.google.com/spreadsheets/...).")
-        if c.get("sheet_id"):
-            fields["sheet_link"].insert(0, f"https://docs.google.com/spreadsheets/d/{c['sheet_id']}")
+        ctk.CTkLabel(fr, text="File CRM (Google Sheet)", font=F(12, "bold"), anchor="w").pack(fill="x", padx=6,
+                                                                                             pady=(8, 0))
+        ctk.CTkLabel(fr, text="Chọn trong danh sách File CRM, hoặc dán link Sheet vào ô.", font=F(11),
+                     text_color=MUTED, anchor="w").pack(fill="x", padx=6)
+        crm_files = st.get("crm_files") or {}
+        crm_names = {f"{f.get('name') or sid}": sid for sid, f in crm_files.items()}
+        sheet_cb = ctk.CTkComboBox(fr, values=list(crm_names) or ["(chưa có file, bấm 📄 File CRM để thêm)"], height=32)
+        sheet_cb.pack(fill="x", padx=6, pady=2)
+        cur_name = next((n for n, sid in crm_names.items() if sid == c.get("sheet_id")), None)
+        sheet_cb.set(cur_name or (f"https://docs.google.com/spreadsheets/d/{c['sheet_id']}" if c.get("sheet_id") else ""))
+
+        class _SheetField:
+            @staticmethod
+            def get():
+                t = sheet_cb.get().strip()
+                return f"https://docs.google.com/spreadsheets/d/{crm_names[t]}" if t in crm_names else t
+        fields["sheet_link"] = _SheetField
+
+        def on_sheet(choice):
+            sid = crm_names.get(choice)
+            if sid and "tab" in fields:
+                fields["tab"].delete(0, "end")
+                fields["tab"].insert(0, (crm_files.get(sid) or {}).get("tab") or "Leads")
+        sheet_cb.configure(command=on_sheet)
         row("Tên tab trong Sheet", "tab")
         row("CampaignID ghi vào Sheet khi thêm dòng mới", "campaign_code", "Ví dụ VCVHTelesale. Để trống thì không ghi.")
         row("TenChienDich ghi vào Sheet khi thêm dòng mới", "campaign_label", "Ví dụ Voucher_Vinhomes.")

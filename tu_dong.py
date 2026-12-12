@@ -69,6 +69,54 @@ RULE_LABELS = [
 ]
 
 
+# ----------------------------------------------------------------- File CRM (Config key "crm_files")
+#   {"folder_id": "...", "auto_sync": true, "synced_at": "...",
+#    "files": {sheet_id: {"name", "tab", "source": "drive"|"tay", "stats": {...}, "stats_at"}}}
+def folder_id_from(text):
+    m = re.search(r"/folders/([A-Za-z0-9_-]{10,})", text or "")
+    return m.group(1) if m else (text or "").strip()
+
+
+def sync_crm_files(store, folder_id=None, now=None):
+    """Lấy danh sách file Google Sheet trong thư mục Drive, gộp vào danh sách File CRM (file thêm tay giữ nguyên;
+    file Drive đã bị xoá khỏi thư mục thì đánh dấu missing). Trả về dict mới."""
+    for _ in range(4):
+        v, ver = store.kv().get("crm_files") or ({}, 0)
+        v = dict(v or {})
+        fid = folder_id or v.get("folder_id")
+        if not fid:
+            raise RuntimeError("chưa có thư mục Drive chứa file CRM")
+        listed = store.drive_list(fid)
+        files = dict(v.get("files") or {})
+        seen = set()
+        for f in listed:
+            seen.add(f["id"])
+            cur = dict(files.get(f["id"]) or {"tab": "Leads", "source": "drive"})
+            cur["name"] = f.get("name") or cur.get("name") or f["id"]
+            cur.pop("missing", None)
+            files[f["id"]] = cur
+        for k, cur in files.items():
+            if cur.get("source") == "drive" and k not in seen:
+                cur["missing"] = True
+        v.update(folder_id=fid, files=files, synced_at=now or now_iso())
+        v.setdefault("auto_sync", True)
+        won, _ = store.kv_put("crm_files", v, ver)
+        if won:
+            return v
+    raise RuntimeError("máy kia đang sửa danh sách File CRM, thử lại")
+
+
+def update_crm_files(store, fn):
+    """Sửa danh sách File CRM bằng hàm fn(dict) -> dict, có thử lại khi 2 máy cùng sửa."""
+    for _ in range(4):
+        v, ver = store.kv().get("crm_files") or ({}, 0)
+        v = fn(dict(v or {}, files=dict((v or {}).get("files") or {})))
+        won, _ = store.kv_put("crm_files", v, ver)
+        if won:
+            return v
+    raise RuntimeError("máy kia đang sửa danh sách File CRM, thử lại")
+
+
 def merge_rules(*layers):
     out = dict(DEFAULT_RULES)
     for lay in layers:
@@ -163,6 +211,12 @@ class Store:
         body["data"] = json.dumps(row.get("data") or {}, ensure_ascii=False)
         res = self.t("call_put", {"row": body, "expect_version": int(expect)})
         return bool(res.get("won")), int(res.get("version") or 0)
+
+    def drive_list(self, folder_id):
+        return self.t("drive_list", {"folder_id": folder_id}).get("files", [])
+
+    def crm_stats(self, sheet_id, tab="Leads"):
+        return self.t("crm_stats", {"sheet_id": sheet_id, "tab": tab or "Leads"})
 
     def kv(self):
         res = self.t("kv_list", {})
@@ -610,6 +664,13 @@ class Engine:
             try:
                 full = self.clock() - last_full > 30 * 60
                 self.refresh(full=full)
+                if full:
+                    cf = (self.kv.get("crm_files") or ({}, 0))[0] or {}
+                    if cf.get("auto_sync", True) and cf.get("folder_id"):
+                        try:
+                            sync_crm_files(self.store)
+                        except Exception as e:
+                            self.log(f"Đồng bộ danh sách File CRM lỗi: {e}")
                 if full:
                     last_full = self.clock()
                 did = self.step()
