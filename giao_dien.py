@@ -136,6 +136,14 @@ def fmt_time(s):
 _NUM = re.compile(r"^\s*[-+]?\d[\d.,]*")
 
 
+def fmt_dur(v):
+    try:
+        n = int(round(float(v)))
+    except (TypeError, ValueError):
+        return "—"
+    return f"{n} giây"
+
+
 def _sort_key(v):
     t = str(v if v is not None else "").strip()
     m = _NUM.match(t)
@@ -1068,13 +1076,13 @@ def build(G, ui):
                       command=lambda a=act: do_action(a, selected_rows())).pack(side="left", padx=3, pady=(0, 4))
     dbox = tk.Frame(d_list, bd=0, highlightthickness=0)
     dbox.pack(fill="both", expand=True, padx=12, pady=(4, 12))
-    dtree = ttk.Treeview(dbox, columns=("cust", "time", "ans", "score", "reason", "status"), show="headings",
+    dtree = ttk.Treeview(dbox, columns=("cust", "time", "dur", "ans", "score", "reason", "status"), show="headings",
                          style="G.Treeview", selectmode="extended")
-    for col, txt, w in (("cust", "Khách", 210), ("time", "Giờ gọi", 115), ("ans", "Lời khách từng bước", 300),
-                        ("score", "Điểm", 50), ("reason", "Lý do (Claude)", 180), ("status", "Trạng thái", 110)):
+    for col, txt, w in (("cust", "Khách", 210), ("time", "Giờ gọi", 115), ("dur", "Thời lượng", 110), ("ans", "Lời khách từng bước", 300),
+                        ("score", "Điểm", 62), ("reason", "Lý do (Claude)", 180), ("status", "Trạng thái", 110)):
         dtree.heading(col, text=txt, anchor="w")
         dtree.column(col, width=w, minwidth=40, anchor="w", stretch=(col in ("ans", "reason")))
-    dtree.configure(displaycolumns=("cust", "time", "score", "status", "ans", "reason"))
+    dtree.configure(displaycolumns=("cust", "time", "dur", "score", "status", "ans", "reason"))
     for tg, col in (("s3", "#DC2626"), ("review", "#B45309"), ("err", "#B91C1C"), ("skip", "#94A3B8"),
                     ("ok", "#15803D"), ("work", "#2563EB")):
         dtree.tag_configure(tg, foreground=col)
@@ -1177,7 +1185,7 @@ def build(G, ui):
             camp_name = "" if view["mode"] == "camp" else f" · {(hub['camps_all'].get(r['campaign_id']) or {}).get('name', '')}"
             dtree.insert("", "end", iid=r["call_id"], tags=(tag,), values=(
                 f"{d.get('phone', '')}  {d.get('name', '')}{camp_name}",
-                fmt_time(d.get('called_at')),
+                fmt_time(d.get('called_at')), fmt_dur(d.get('duration')),
                 answers_line(d), "—" if sc is None else sc, d.get("reason", "") or d.get("error", ""),
                 status_label(r)))
             d_rows[r["call_id"]] = r
