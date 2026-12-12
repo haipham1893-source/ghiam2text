@@ -821,6 +821,34 @@ def check_release(store, current):
     return None
 
 
+def fill_missing_files(store, code_dir, current):
+    """Bản cũ chỉ chép những file nó biết; file mới thêm (vd giao_dien.py ở bản 13) thì lấy bù từ gói của
+    bản đang chạy. Trả về danh sách file đã bù."""
+    import io
+    import zipfile
+    missing = [n for n in APP_FILES if not os.path.exists(os.path.join(code_dir, n))]
+    if not missing:
+        return []
+    rel, _ = store.kv().get("release") or (None, 0)
+    if not isinstance(rel, dict) or ver_tuple(rel.get("version")) != ver_tuple(current):
+        return []
+    data = store.file(rel["drive_id"])
+    if hashlib.sha256(data).hexdigest() != rel.get("sha256"):
+        raise RuntimeError("gói tải về sai mã kiểm tra")
+    z = zipfile.ZipFile(io.BytesIO(data))
+    done = []
+    for n in missing:
+        if n in z.namelist():
+            body = z.read(n)
+            compile(body.decode("utf-8"), n, "exec")
+            tmp = os.path.join(code_dir, n + ".moi")
+            with open(tmp, "wb") as f:
+                f.write(body)
+            os.replace(tmp, os.path.join(code_dir, n))
+            done.append(n)
+    return done
+
+
 def apply_release(store, rel, code_dir, launcher_version, progress=None):
     """Tải gói .zip bản mới qua n8n, kiểm sha256, sao lưu bản đang chạy rồi thay file.
     progress(bước 1..4) báo tiến trình. Trả về câu báo. Lỗi thì raise, file đang chạy giữ nguyên."""

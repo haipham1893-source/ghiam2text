@@ -4749,7 +4749,15 @@ def gui():
                 return
     gui_fn["select_job"] = select_job
     try:
-        import giao_dien
+        try:
+            import giao_dien
+        except ImportError:
+            import tu_dong
+            got = tu_dong.fill_missing_files(auto_store(), code_dir(), APP_VERSION)
+            log(f"Đã lấy bù file của bản {APP_VERSION}: {', '.join(got) or 'không có'}")
+            if code_dir() not in sys.path:
+                sys.path.insert(0, code_dir())
+            import giao_dien
         gd = giao_dien.build(sys.modules[__name__], {
             "ctk": ctk, "tk": tk, "ttk": ttk, "messagebox": messagebox, "root": root, "pages": pages,
             "show": show, "F": F, "card": card, "title": title, "q": q, "ACCENT": ACCENT, "ACCENT2": ACCENT2,

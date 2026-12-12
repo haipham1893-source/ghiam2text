@@ -218,3 +218,28 @@ def test_act_on_calls():
     assert ok == 0 and bad == 5
     ok, _ = T.act_on_calls(store, rows[:1], "review")
     assert ok == 1 and fake.calls[rows[0]["call_id"]]["status"] == T.S_REVIEW
+
+
+def test_fill_missing_files(tmp_path):
+    import hashlib
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n in T.APP_FILES:
+            z.writestr(n, f"X = '{n}'\n")
+    data = buf.getvalue()
+
+    class S:
+        def kv(self):
+            return {"release": ({"version": "13.0", "drive_id": "d", "sha256": hashlib.sha256(data).hexdigest()}, 5)}
+
+        def file(self, _id):
+            return data
+    for n in T.APP_FILES:
+        if n != "giao_dien.py":
+            (tmp_path / n).write_text("cu")
+    assert T.fill_missing_files(S(), str(tmp_path), "13.0") == ["giao_dien.py"]
+    assert (tmp_path / "giao_dien.py").read_text() == "X = 'giao_dien.py'\n"
+    assert (tmp_path / "ghiam2text.py").read_text() == "cu"
+    assert T.fill_missing_files(S(), str(tmp_path), "13.0") == []

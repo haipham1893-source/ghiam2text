@@ -490,8 +490,11 @@ def build(G, ui):
         def open_sheet():
             sid = sel()
             if sid:
-                import webbrowser
-                webbrowser.open(f"https://docs.google.com/spreadsheets/d/{sid}/edit")
+                if hasattr(os, "startfile"):
+                    os.startfile(f"https://docs.google.com/spreadsheets/d/{sid}/edit")
+                else:
+                    import webbrowser
+                    webbrowser.open(f"https://docs.google.com/spreadsheets/d/{sid}/edit")
 
         def remove():
             sid = sel()

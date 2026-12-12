@@ -9,7 +9,6 @@ import os
 import re
 import threading
 import time
-import webbrowser
 
 import tu_dong as T
 
@@ -65,6 +64,15 @@ def answers_line(d):
         if t:
             parts.append(f"{n}: {t}{' ⚠' if flag and n not in fixed else ''}")
     return "  ·  ".join(parts) or "—"
+
+
+def open_url(url):
+    """Mở link bằng trình duyệt mặc định (os.startfile trên Windows: vỏ exe có thể không gom module webbrowser)."""
+    if hasattr(os, "startfile"):
+        os.startfile(url)
+        return
+    import webbrowser
+    webbrowser.open(url)
 
 
 def norm_crm(v):
@@ -269,7 +277,7 @@ def build(G, ui):
 
     def open_sheet(sid):
         if sid:
-            webbrowser.open(f"https://docs.google.com/spreadsheets/d/{sid}/edit")
+            open_url(f"https://docs.google.com/spreadsheets/d/{sid}/edit")
 
     def read_sheet_stats(c):
         sid, tab = c.get("sheet_id"), c.get("tab") or "Leads"
