@@ -490,8 +490,13 @@ class Engine:
         self.since = None
         self.kv = {}
         self.stop = threading.Event()
+        self.woke = threading.Event()
         self.state = "Chưa chạy"
         self.lock = threading.RLock()
+
+    def wake(self):
+        """Sếp vừa bấm gì đó: thôi nghỉ, làm ngay."""
+        self.woke.set()
 
     # ---- tiện ích
     def log(self, m):
@@ -897,7 +902,10 @@ class Engine:
             if not did:
                 c = self.counts()
                 self.set_state(f"Rảnh · chờ nghe {c[S_REVIEW]}, lỗi {c[S_ERR_DL] + c[S_ERR_CL] + c[S_ERR_PUSH]}")
-                self.stop.wait(idle_sleep)
+                end = time.time() + idle_sleep
+                while not self.stop.is_set() and not self.woke.is_set() and time.time() < end:
+                    self.stop.wait(1)
+                self.woke.clear()
         self.set_state("Đã dừng")
 
 

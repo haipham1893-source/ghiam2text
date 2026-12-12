@@ -87,8 +87,16 @@ def camp_stats(rows):
     return out
 
 
+WATCH_LABEL = {T.S_HEARD: "⏳ Chờ Claude chấm", T.S_SCORING: "⏳ Claude đang chấm", T.S_PUSH: "⏳ Chờ đẩy Sheet",
+               T.S_HEARING: "⏳ Đang nghe"}
+
+
 def status_label(r):
     d = r.get("data") or {}
+    if r.get("_pending"):
+        return r["_pending"]
+    if r.get("_watch") and r["status"] in WATCH_LABEL:
+        return WATCH_LABEL[r["status"]]
     if r["status"] == T.S_DONE and d.get("skipped"):
         return "Bỏ (không đẩy)"
     if r["status"] == T.S_DONE and d.get("score") == 0 and d.get("pushed_at") and not d.get("manual"):
@@ -417,7 +425,8 @@ def build(G, ui):
 
         def work():
             store = G.auto_store()
-            rows, _ = store.calls("0000")
+            rows, srv_now = store.calls("0000")
+            hub["srv_now"] = srv_now
             kv = store.kv()
             prog = {}
             for it in list(st_main.get("queue") or []):
@@ -429,6 +438,14 @@ def build(G, ui):
 
         def ok(res):
             rows, kv, prog = res
+            old = {r["call_id"]: r for r in hub["calls"]}
+            for r in rows:
+                o = old.get(r["call_id"])
+                if o is not None:
+                    if o.get("_pending") and o.get("version") == r.get("version"):
+                        r["_pending"] = o["_pending"]
+                    if o.get("_watch"):
+                        r["_watch"] = o["_watch"]
             hub.update(calls=rows, at=time.time(), err="", busy=False, file_prog=prog,
                        camps={k: c for k, c in ((kv.get("campaigns") or ({}, 0))[0] or {}).items()
                               if isinstance(c, dict) and not c.get("deleted")},
@@ -1155,7 +1172,7 @@ def build(G, ui):
     dtree = ttk.Treeview(dbox, columns=("cust", "time", "dur", "score", "status", "reason") + STEP_COLS,
                          show="headings", style="G.Treeview", selectmode="extended")
     for col, txt, w in (("cust", "Khách", 190), ("time", "Giờ gọi", 105), ("dur", "Giây", 55),
-                        ("score", "Điểm", 60), ("status", "Trạng thái", 135), ("reason", "Đánh giá (Claude)", 230)) + \
+                        ("score", "Điểm", 60), ("status", "Trạng thái", 165), ("reason", "Đánh giá (Claude)", 230)) + \
             tuple((c, f"Bước {i + 1}", 170) for i, c in enumerate(STEP_COLS)):
         dtree.heading(col, text=txt, anchor="w")
         dtree.column(col, width=w, minwidth=40, anchor="w", stretch=False)
@@ -1331,6 +1348,69 @@ def build(G, ui):
     dtree.bind("<Control-a>", lambda _e: (dtree.selection_set(dtree.get_children()), "break")[1])
     dtree.bind("<Control-A>", lambda _e: (dtree.selection_set(dtree.get_children()), "break")[1])
 
+    def live(r):
+        """Dòng hiện tại trong dữ liệu (khung bên phải có thể giữ bản cũ sau một lần tự làm mới)."""
+        return next((x for x in hub["calls"] if x["call_id"] == r["call_id"]), r)
+
+    FINAL = (T.S_DONE, T.S_REVIEW, T.S_ERR_DL, T.S_ERR_CL, T.S_ERR_PUSH)
+    watch = {"ids": set(), "until": 0, "running": False}
+
+    def wake_engine():
+        try:
+            eng = (auto.get("st") or {}).get("eng")
+            if eng is not None and hasattr(eng, "wake"):
+                eng.wake()
+        except Exception:
+            pass
+
+    def watch_calls(rows, secs=240):
+        """Theo dõi nhanh (4 giây/lần, chỉ lấy dòng vừa đổi) các cuộc sếp vừa bấm, tới khi xong hẳn."""
+        wake_engine()
+        for r in rows:
+            r["_watch"] = time.time()
+            watch["ids"].add(r["call_id"])
+        watch["until"] = time.time() + secs
+        if not watch["running"]:
+            watch["running"] = True
+            root.after(2500, watch_tick)
+
+    def watch_tick():
+        if not watch["ids"] or time.time() > watch["until"]:
+            for r in hub["calls"]:
+                r.pop("_watch", None)
+            watch.update(ids=set(), running=False)
+            draw_detail() if pg_d.winfo_ismapped() else None
+            return
+        since = hub.get("srv_now")
+
+        def work():
+            return G.auto_store().calls(since or "0000")
+
+        def ok(res):
+            rows, now = res
+            hub["srv_now"] = now
+            by = {r["call_id"]: r for r in hub["calls"]}
+            for nr in rows:
+                o = by.get(nr["call_id"])
+                if o is None:
+                    hub["calls"].append(nr)
+                    continue
+                if nr.get("version", 0) >= o.get("version", 0) and not o.get("_pending"):
+                    w = o.get("_watch")
+                    o.clear()
+                    o.update(nr)
+                    if w and nr["status"] not in FINAL:
+                        o["_watch"] = w
+                if nr["status"] in FINAL:
+                    watch["ids"].discard(nr["call_id"])
+            if rows and pg_d.winfo_ismapped():
+                draw_detail()
+            root.after(4000, watch_tick)
+
+        def fail(_e):
+            root.after(6000, watch_tick)
+        bg(work, ok, fail)
+
     act_st = {"busy": False, "n": 0, "t": 0, "label": ""}
     act_bar = ctk.CTkLabel(d_list, text="", font=F(13, "bold"), height=34, corner_radius=8,
                            fg_color=("#DBEAFE", "#1E3A8A"), text_color=("#1E3A8A", "#DBEAFE"), anchor="w")
@@ -1366,6 +1446,9 @@ def build(G, ui):
             return
         store = G.auto_store()
         act_st.update(busy=True, n=0, t=len(rows), label=T.ACTIONS[action])
+        for r_ in rows:
+            r_["_pending"] = f"⏳ {T.ACTIONS[action]}…"
+        draw_detail()
         poll_act()
 
         def prog(n, t):
@@ -1373,6 +1456,9 @@ def build(G, ui):
 
         def done(res):
             act_st["busy"] = False
+            for r_ in rows:
+                r_.pop("_pending", None)
+            watch_calls([r_ for r_ in rows if r_["status"] not in FINAL])
             if action.startswith("score"):
                 sc = int(action[5:])
                 pushed = sc in (camp_rules_of(rows[0]["campaign_id"]).get("push_scores") or [])
@@ -1383,10 +1469,11 @@ def build(G, ui):
             msg = f"✓ {T.ACTIONS[action]}: xong {res[0]} cuộc" + (f", {res[1]} cuộc không áp được" if res[1] else "") + "." + tail
             show_act(msg, "ok" if not res[1] else "err", hide_after=12000)
             draw_detail()
-            refresh(force=True)
 
         def fail(e):
             act_st["busy"] = False
+            for r_ in rows:
+                r_.pop("_pending", None)
             show_act(f"✗ {T.ACTIONS[action]} lỗi: {e}", "err", hide_after=15000)
             draw_detail()
         bg(lambda: T.act_on_calls(store, rows, action, rules_of=camp_rules_of, progress=prog), done, fail)
@@ -1492,6 +1579,7 @@ def build(G, ui):
                          wraplength=310).pack(fill="x", padx=6, pady=(6, 0))
 
         def save():
+            lr = live(r)
             fixes = {}
             for n, (e, heard_text) in entries.items():
                 v = e.get().strip()
@@ -1502,18 +1590,19 @@ def build(G, ui):
                             f.write(f"{n}\t{heard_text}\t{v}\n")
                     except Exception:
                         pass
-            dd = dict(d, fixed=dict(d.get("fixed") or {}, **fixes), reviewed=True, tries=0, retry_at=0)
+            d0 = lr.get("data") or d
+            dd = dict(d0, fixed=dict(d0.get("fixed") or {}, **fixes), reviewed=True, tries=0, retry_at=0)
             for k in T._CLEAR_SCORE:
                 dd.pop(k, None)
             row = {"call_id": r["call_id"], "campaign_id": r["campaign_id"], "status": T.S_HEARD, "lock_by": "",
                    "lock_at": "", "data": dd}
 
             typed = {n for n, (e, heard_text) in entries.items() if e.get().strip()}
-            samples = T.text_samples(r, fixes, typed)
+            samples = T.text_samples(lr, fixes, typed)
 
             def work():
                 store = G.auto_store()
-                won, ver = store.put(row, r["version"])
+                won, ver = store.put(row, lr["version"])
                 if not won:
                     raise RuntimeError("Cuộc này vừa đổi ở máy kia, sếp bấm lại sau vài giây.")
                 try:
@@ -1522,19 +1611,33 @@ def build(G, ui):
                     q.put(("log", f"Không ghi được mẫu học: {e_}"))
                 return ver
 
-            def ok(_v):
-                flash("✓ Đã lưu, Claude sẽ chấm lại rồi đẩy lên Sheet theo quy tắc.")
-                nxt = next_review(r["call_id"])
-                view["focus"] = nxt
-                panel_st.update(cid=None, dirty=False)
-                refresh(force=True)
-            bg(work, ok, lambda e: mb.showwarning("Lưu", str(e)))
+            backup = (lr["status"], lr.get("data"))
+            lr.update(status=T.S_HEARD, data=dd, _pending="⏳ Đang lưu…")
+            view["focus"] = next_review(r["call_id"])
+            panel_st.update(cid=None, dirty=False)
+            show_act("⏳ Đang lưu câu sửa…")
+            draw_detail()
+
+            def ok(v):
+                lr.pop("_pending", None)
+                lr["version"] = v
+                show_act("✓ Đã lưu. Claude sẽ chấm lại rồi đẩy lên Sheet theo quy tắc; bảng tự cập nhật.", "ok",
+                         hide_after=8000)
+                watch_calls([lr])
+                draw_detail()
+
+            def fail(e):
+                lr.pop("_pending", None)
+                lr["status"], lr["data"] = backup
+                show_act(f"✗ Chưa lưu được: {e}", "err", hide_after=15000)
+                draw_detail()
+            bg(work, ok, fail)
         bb = ctk.CTkFrame(box, fg_color="transparent")
         bb.pack(fill="x", padx=6, pady=10)
         ctk.CTkButton(bb, text="💾 Lưu, chấm và đẩy", height=34, font=F(12, "bold"), fg_color="#16A34A",
                       hover_color="#15803D", command=save).pack(side="left", fill="x", expand=True)
         ctk.CTkButton(bb, text="🤖 Chấm lại", height=34, width=90, font=F(12, "bold"), fg_color="#7C3AED",
-                      command=lambda: do_action("rescore", [r], confirm=False)).pack(side="left", padx=(6, 0))
+                      command=lambda: do_action("rescore", [live(r)], confirm=False)).pack(side="left", padx=(6, 0))
         qb = ctk.CTkFrame(box, fg_color="transparent")
         qb.pack(fill="x", padx=6, pady=(0, 6))
         ctk.CTkLabel(qb, text="Không cần nghe, đặt điểm luôn:", font=F(11), text_color=MUTED).pack(anchor="w")
@@ -1545,7 +1648,7 @@ def build(G, ui):
             nxt = next_review(r["call_id"])
             view["focus"] = nxt
             panel_st.update(cid=None, dirty=False)
-            do_action(f"score{sc_}", [r], confirm=False)
+            do_action(f"score{sc_}", [live(r)], confirm=False)
         for sc_, col in ((0, "#94A3B8"), (1, "#F59E0B"), (2, "#3B82F6"), (3, "#DC2626")):
             ctk.CTkButton(qrow, text=f"{sc_} điểm" + (" (bỏ)" if sc_ == 0 else ""), height=30, width=10,
                           font=F(11, "bold"), fg_color=col, command=lambda v=sc_: quick(v)).pack(
